@@ -58,7 +58,7 @@ final class EmptyHandInput implements AutoCloseable {
         var direction = eye.getDirection();
         var blockReach = p.getAttribute(Attribute.BLOCK_INTERACTION_RANGE);
         double blocks = blockReach == null ? 4.5 : blockReach.getValue();
-        if (p.getWorld().rayTraceBlocks(eye, direction, Math.min(16, blocks), FluidCollisionMode.NEVER, true) != null) return false;
+        if (p.getWorld().rayTraceBlocks(eye, direction, Math.max(0, blocks), FluidCollisionMode.NEVER, false) != null) return false;
         var entityReach = p.getAttribute(Attribute.ENTITY_INTERACTION_RANGE);
         double entities = entityReach == null ? 3 : entityReach.getValue();
         return p.getWorld().rayTraceEntities(eye, direction, Math.min(16, entities), .05,

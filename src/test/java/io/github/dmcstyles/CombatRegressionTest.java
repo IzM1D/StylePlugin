@@ -35,7 +35,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockbukkit.mockbukkit.MockBukkit;
 import org.mockbukkit.mockbukkit.ServerMock;
-import org.mockbukkit.mockbukkit.entity.PlayerMock;
 import org.mockbukkit.mockbukkit.entity.InteractionMock;
 import org.mockbukkit.mockbukkit.entity.ZombieMock;
 import org.mockbukkit.mockbukkit.world.WorldMock;
@@ -49,14 +48,23 @@ class CombatRegressionTest {
 
     // Ray tracing and raw keyboard state are outside MockBukkit's implementation. These stubs
     // supply explicit aim/input; the tests exercise the plugin's actual events and scheduled state.
-    static class TestPlayer extends PlayerMock {
+    static class TestPlayer extends MovementPlayerMock {
+        int velocityUpdates;
+        int flightUpdates;
         final java.util.List<EquipmentSlot> swings = new java.util.ArrayList<>();
         final java.util.List<Integer> swingDurations = new java.util.ArrayList<>();
         final java.util.List<EquipmentSlot> wornHands = new java.util.ArrayList<>();
         final java.util.List<Integer> wearAmounts = new java.util.ArrayList<>();
         TestPlayer(ServerMock server) { super(server, "Fighter"); }
+        @Override public void setFlySpeed(float value) { super.setFlySpeed(value); flightUpdates++; }
+        @Override public void setAllowFlight(boolean value) { super.setAllowFlight(value); flightUpdates++; }
+        @Override public void setFlying(boolean value) { super.setFlying(value); flightUpdates++; }
+        @Override public void setVelocity(Vector velocity) { super.setVelocity(velocity); velocityUpdates++; }
         @Override public double getGravity() { return hasGravity() ? .08 : 0; }
         @Override public float getAirDrag() { return .98f; }
+        @Override public RayTraceResult rayTraceBlocks(double reach, FluidCollisionMode fluid) {
+            return getWorld().rayTraceBlocks(getEyeLocation(), getEyeLocation().getDirection(), reach, fluid, false);
+        }
         @Override public void damageItemStack(EquipmentSlot slot, int amount) {
             // MockBukkit does not implement this Paper call. Record requests and model plain
             // unenchanted durability so the combo can be tested across real item-meta changes.
@@ -96,6 +104,7 @@ class CombatRegressionTest {
         LivingEntity aimed;
         boolean solidAim;
         boolean wall;
+        org.bukkit.block.Block aimedBlock;
         @Override public java.util.Collection<Entity> getNearbyEntities(BoundingBox area) {
             // Paper queries overlapping entity AABBs; MockBukkit normally tests only the foot point.
             return getEntities().stream().filter(entity -> area.overlaps(entity.getBoundingBox())).toList();
@@ -112,6 +121,7 @@ class CombatRegressionTest {
         }
         @Override public RayTraceResult rayTraceBlocks(Location eye, Vector direction, double reach,
                 FluidCollisionMode fluid, boolean ignorePassable) {
+            if (aimedBlock != null) return new RayTraceResult(eye.toVector().add(direction), aimedBlock, org.bukkit.block.BlockFace.NORTH);
             return solidAim ? new RayTraceResult(eye.toVector().add(direction)) : null;
         }
         @Override public RayTraceResult rayTraceEntities(Location eye, Vector direction, double reach,
@@ -204,7 +214,7 @@ class CombatRegressionTest {
         assertTrue(hit().isCancelled());
         for (int i = 0; i < 4; i++) {
             PlayerMoveEvent movement = new PlayerMoveEvent(player, player.getLocation(), player.getLocation().add(.1, 0, 0));
-            plugin.move(movement);
+            server.getPluginManager().callEvent(movement);
             assertFalse(movement.isCancelled());
             assertTrue(hit().isCancelled());
             server.getScheduler().performTicks(1);
@@ -245,7 +255,8 @@ class CombatRegressionTest {
         sensorClick(first);
         server.getScheduler().performTicks(2);
         assertEquals(6, hit().getFinalDamage());
-        assertEquals(player.getAttribute(Attribute.MOVEMENT_SPEED).getBaseValue(), player.getAttribute(Attribute.MOVEMENT_SPEED).getValue());
+        assertEquals(0, player.getWalkSpeed());
+        assertEquals(0, player.getAttribute(Attribute.MOVEMENT_SPEED).getValue());
         server.getScheduler().performTicks(3);
         assertEquals(12, hit().getFinalDamage());
         server.getScheduler().performTicks(1);
@@ -335,12 +346,16 @@ class CombatRegressionTest {
     }
 
     private HurtTarget startAirCombo() {
+        return startCombo(false);
+    }
+
+    private HurtTarget startCombo(boolean onGround) {
         var victim = new HurtTarget(server);
         victim.teleport(new Location(world, 0, 65, 2));
         world.addEntity(victim);
         world.aimed = victim;
         player.getInventory().setItemInOffHand(ItemStack.of(Material.WOODEN_SWORD));
-        player.setOnGround(false);
+        player.setOnGround(onGround);
         player.setVelocity(new Vector(.2, -.6, .1));
         choose("swordmaster");
         click();
@@ -352,13 +367,17 @@ class CombatRegressionTest {
         startAirCombo();
         assertFalse(player.hasGravity());
         assertEquals(new Vector(), player.getVelocity());
-        assertEquals(player.getAttribute(Attribute.MOVEMENT_SPEED).getBaseValue(), player.getAttribute(Attribute.MOVEMENT_SPEED).getValue());
+        assertEquals(0, player.getWalkSpeed());
+        assertEquals(0, player.getAttribute(Attribute.MOVEMENT_SPEED).getValue());
+        assertNull(player.getVehicle());
+        assertTrue(player.getAllowFlight());
+        assertTrue(player.isFlying());
+        assertEquals(0, player.getFlySpeed());
         var move = new PlayerMoveEvent(player, player.getLocation(), player.getLocation().add(1, -1, 1));
         move.getTo().setYaw(80);
-        plugin.move(move);
-        assertTrue(move.isCancelled());
-        assertEquals(80, move.getFrom().getYaw());
-        assertEquals(player.getLocation().getY(), move.getFrom().getY());
+        server.getPluginManager().callEvent(move);
+        assertFalse(move.isCancelled());
+        assertEquals(80, move.getTo().getYaw());
         var held = new org.bukkit.event.player.PlayerItemHeldEvent(player, 0, 1);
         plugin.held(held);
         assertTrue(held.isCancelled());
@@ -371,10 +390,13 @@ class CombatRegressionTest {
         assertEquals(new Vector(), player.getVelocity());
         server.getScheduler().performTicks(1);
         assertTrue(player.hasGravity());
+        assertFalse(player.isInsideVehicle());
+        assertFalse(player.isFlying());
+        assertFalse(player.getAllowFlight());
         assertTrue(player.getAttribute(Attribute.MOVEMENT_SPEED).getValue() > 0);
         assertEquals(4, player.getFallDistance());
         var after = new PlayerMoveEvent(player, player.getLocation(), player.getLocation().add(0, -.1, 0));
-        plugin.move(after);
+        server.getPluginManager().callEvent(after);
         assertFalse(after.isCancelled());
     }
 
@@ -382,6 +404,10 @@ class CombatRegressionTest {
         startAirCombo();
         assertFalse(player.hasGravity());
         player.teleport(new Location(world, 5, 66, 0));
+        assertEquals(new Location(world, 5, 66, 0), player.getLocation());
+        assertFalse(player.isInsideVehicle());
+        assertFalse(player.isFlying());
+        assertFalse(player.getAllowFlight());
         assertTrue(player.hasGravity());
         assertTrue(player.getAttribute(Attribute.MOVEMENT_SPEED).getValue() > 0);
         assertFalse(player.getPersistentDataContainer().has(new NamespacedKey(plugin, "combo_original_gravity")));
@@ -401,6 +427,10 @@ class CombatRegressionTest {
         server.getPluginManager().disablePlugin(plugin);
         assertTrue(player.hasGravity());
         assertTrue(player.getAttribute(Attribute.MOVEMENT_SPEED).getValue() > 0);
+        assertEquals(.2f, player.getWalkSpeed());
+        assertFalse(player.isFlying());
+        assertFalse(player.getAllowFlight());
+        assertFalse(player.isInsideVehicle());
     }
 
     private HurtTarget targetAt(double x, double y, double z) {
@@ -411,8 +441,12 @@ class CombatRegressionTest {
     }
 
     private void startAxe() {
+        startAxe(true);
+    }
+
+    private void startAxe(boolean onGround) {
         player.getInventory().setItemInMainHand(ItemStack.of(Material.IRON_AXE));
-        player.setOnGround(true);
+        player.setOnGround(onGround);
         player.registerAttribute(Attribute.ATTACK_DAMAGE);
         player.getAttribute(Attribute.ATTACK_DAMAGE).setBaseValue(9);
         choose("swordmaster");
@@ -565,7 +599,7 @@ class CombatRegressionTest {
         assertFalse(hit().isCancelled());
     }
 
-    @Test void stunKeepsMovementSpeedAndExternalModifiersUnchangedWithoutAllowingWalking() {
+    @Test void stunStopsClientWalkingWithoutCorrectionsAndRestoresExternalSpeed() {
         var speed = player.getAttribute(Attribute.MOVEMENT_SPEED);
         speed.setBaseValue(.16);
         var external = new org.bukkit.attribute.AttributeModifier(new NamespacedKey("external", "bonus"),
@@ -575,13 +609,510 @@ class CombatRegressionTest {
         targetAt(0, 65, 1);
         startAxe();
         completeAxeLanding();
-        assertEquals(before, speed.getValue());
-        assertNull(speed.getModifier(new NamespacedKey(plugin, "movement_lock")));
+        assertEquals(.16, speed.getBaseValue());
+        assertEquals(0, speed.getValue());
+        assertEquals(0, player.getWalkSpeed());
+        assertNotNull(speed.getModifier(external.getKey()));
         var move = new PlayerMoveEvent(player, player.getLocation(), player.getLocation().add(1, 0, 0));
-        plugin.move(move);
-        assertTrue(move.isCancelled());
+        server.getPluginManager().callEvent(move);
+        assertFalse(move.isCancelled());
         server.getScheduler().performTicks(30);
         assertEquals(before, speed.getValue());
         assertNotNull(speed.getModifier(external.getKey()));
+    }
+
+    @Test void groundedStunDoesNotResendVelocityOrCorrectMovementAndLookPackets() {
+        startAxe();
+        completeAxeLanding();
+        int velocityUpdates = player.velocityUpdates;
+        int[] teleports = {0};
+        server.getPluginManager().registerEvents(new Listener() {
+            @EventHandler public void teleport(org.bukkit.event.player.PlayerTeleportEvent event) {
+                if (event.getPlayer() == player) teleports[0]++;
+            }
+        }, plugin);
+        for (int i = 0; i < 29; i++) {
+            var destination = player.getLocation();
+            destination.setYaw(i * 12);
+            destination.setPitch(i - 15);
+            var look = new PlayerMoveEvent(player, player.getLocation(), destination);
+            server.getPluginManager().callEvent(look);
+            assertFalse(look.isCancelled());
+            assertEquals(destination, look.getTo());
+            server.getScheduler().performTicks(1);
+            assertEquals(0, player.getWalkSpeed());
+        }
+        assertEquals(velocityUpdates, player.velocityUpdates);
+        assertEquals(0, teleports[0]);
+        server.getScheduler().performTicks(1);
+        assertEquals(.2f, player.getWalkSpeed());
+    }
+
+    @Test void hoveringDoesNotResendVelocityOrAbilitiesAndCannotToggleFlightOff() {
+        player.setFallDistance(7);
+        startAirCombo();
+        int velocityUpdates = player.velocityUpdates;
+        int flightUpdates = player.flightUpdates;
+        var toggle = new org.bukkit.event.player.PlayerToggleFlightEvent(player, false);
+        server.getPluginManager().callEvent(toggle);
+        assertTrue(toggle.isCancelled());
+        server.getScheduler().performTicks(13);
+        assertEquals(velocityUpdates, player.velocityUpdates);
+        assertEquals(flightUpdates, player.flightUpdates);
+        assertNull(player.getVehicle());
+        player.setFallDistance(0); // Vanilla flight resets fall distance; the saved distance must survive.
+        server.getScheduler().performTicks(1);
+        assertFalse(player.isInsideVehicle());
+        assertFalse(player.isFlying());
+        assertFalse(player.getAllowFlight());
+        assertEquals(7, player.getFallDistance());
+    }
+
+    @Test void comboDoesNotUseMountEventsEvenWhenAnotherPluginDisallowsVehicles() {
+        int[] mounts = {0};
+        server.getPluginManager().registerEvents(new Listener() {
+            @EventHandler public void mount(org.bukkit.event.entity.EntityMountEvent event) {
+                if (event.getEntity() == player) { mounts[0]++; event.setCancelled(true); }
+            }
+        }, plugin);
+        HurtTarget victim = startAirCombo();
+        assertEquals(1, victim.hits);
+        assertEquals(0, mounts[0]);
+        assertFalse(player.isInsideVehicle());
+        assertFalse(player.hasGravity());
+        assertEquals(0, player.getWalkSpeed());
+        assertTrue(world.getEntities().stream().noneMatch(entity -> entity instanceof org.bukkit.entity.ArmorStand));
+        server.getScheduler().performTicks(14);
+        assertEquals(3, victim.hits);
+        assertFalse(player.isInsideVehicle());
+    }
+
+    @Test void gameModeChangeInterruptsComboAndRestoresMovementInsteadOfCorrectingPosition() {
+        HurtTarget victim = startAirCombo();
+        var change = new org.bukkit.event.player.PlayerGameModeChangeEvent(player, org.bukkit.GameMode.CREATIVE);
+        server.getPluginManager().callEvent(change);
+        assertFalse(player.isInsideVehicle());
+        assertTrue(player.hasGravity());
+        assertEquals(.2f, player.getWalkSpeed());
+        server.getScheduler().performTicks(14);
+        assertEquals(1, victim.hits);
+    }
+
+    @Test void cancelledTeleportKeepsHoverUntilComboActuallyEnds() {
+        startAirCombo();
+        server.getPluginManager().registerEvents(new Listener() {
+            @EventHandler public void teleport(org.bukkit.event.player.PlayerTeleportEvent event) {
+                if (event.getPlayer() == player) event.setCancelled(true);
+            }
+        }, plugin);
+        assertFalse(player.teleport(new Location(world, 5, 66, 0)));
+        assertNull(player.getVehicle());
+        assertTrue(player.isFlying());
+        assertFalse(player.hasGravity());
+        server.getScheduler().performTicks(14);
+        assertFalse(player.isFlying());
+        assertFalse(player.getAllowFlight());
+        assertTrue(player.hasGravity());
+        assertEquals(.2f, player.getWalkSpeed());
+    }
+
+    @Test void deathDuringHoverRestoresFlightAndSpeedWithoutMovingThePlayer() {
+        startAirCombo();
+        Location location = player.getLocation();
+        plugin.death(new org.bukkit.event.entity.PlayerDeathEvent(player,
+            DamageSource.builder(DamageType.GENERIC).build(), new java.util.ArrayList<>(), 0, (String) null));
+        assertFalse(player.isFlying());
+        assertFalse(player.getAllowFlight());
+        assertFalse(player.isInsideVehicle());
+        assertTrue(player.hasGravity());
+        assertEquals(.2f, player.getWalkSpeed());
+        assertEquals(location, player.getLocation());
+    }
+
+    @Test void comboExitNeedsNoTeleportAndPreservesLookAndSavedFallDistance() {
+        player.setFallDistance(9);
+        startAirCombo();
+        Location look = player.getLocation();
+        look.setYaw(135);
+        look.setPitch(-25);
+        player.setLocation(look);
+        int[] teleports = {0};
+        server.getPluginManager().registerEvents(new Listener() {
+            @EventHandler public void teleport(org.bukkit.event.player.PlayerTeleportEvent event) {
+                if (event.getPlayer() == player) teleports[0]++;
+            }
+        }, plugin);
+        player.setFallDistance(0);
+        server.getScheduler().performTicks(13);
+        assertEquals(0, teleports[0]);
+        server.getScheduler().performTicks(1);
+        assertEquals(0, teleports[0]);
+        assertEquals(look, player.getLocation());
+        assertEquals(9, player.getFallDistance());
+        assertTrue(player.hasGravity());
+        assertEquals(.2f, player.getWalkSpeed());
+        assertFalse(player.isInsideVehicle());
+    }
+
+    @Test void axeCanLaunchInMidairOnceAndStillImpactsOnlyWhenLanding() {
+        var victim = targetAt(0, 65, 1);
+        player.setVelocity(new Vector(.15, -.7, .2));
+        player.setFallDistance(8);
+        startAxe(false);
+        assertEquals(.15, player.getVelocity().getX());
+        assertEquals(.2, player.getVelocity().getZ());
+        assertTrue(player.getVelocity().getY() > 0);
+        int updates = player.velocityUpdates;
+        click();
+        assertEquals(updates, player.velocityUpdates); // No repeated aerial boosts while the move is active.
+        server.getScheduler().performTicks(5);
+        assertEquals(0, victim.hits);
+        assertFalse(player.isInsideVehicle());
+        completeAxeLanding();
+        assertEquals(1, victim.hits);
+        assertEquals(0, player.getWalkSpeed());
+        server.getScheduler().performTicks(30);
+        assertEquals(1, victim.hits);
+        assertEquals(.2f, player.getWalkSpeed());
+    }
+
+    @Test void axeStunAllowsSlotHandAndInventoryChangesButKeepsMovementAndJumpLocked() {
+        startAxe();
+        var airborneSlot = new org.bukkit.event.player.PlayerItemHeldEvent(player, 0, 1);
+        server.getPluginManager().callEvent(airborneSlot);
+        assertTrue(airborneSlot.isCancelled());
+        completeAxeLanding();
+        var held = new org.bukkit.event.player.PlayerItemHeldEvent(player, 0, 1);
+        server.getPluginManager().callEvent(held);
+        assertFalse(held.isCancelled());
+        var swap = new org.bukkit.event.player.PlayerSwapHandItemsEvent(player,
+            ItemStack.of(Material.SHIELD), player.getInventory().getItemInMainHand());
+        server.getPluginManager().callEvent(swap);
+        assertFalse(swap.isCancelled());
+        var view = new org.mockbukkit.mockbukkit.inventory.PlayerInventoryViewMock(player,
+            server.createInventory(player, 9));
+        var inventory = new org.bukkit.event.inventory.InventoryClickEvent(view,
+            org.bukkit.event.inventory.InventoryType.SlotType.CONTAINER, 9,
+            org.bukkit.event.inventory.ClickType.LEFT, org.bukkit.event.inventory.InventoryAction.PICKUP_ALL);
+        server.getPluginManager().callEvent(inventory);
+        assertFalse(inventory.isCancelled());
+        player.getInventory().setItemInMainHand(ItemStack.of(Material.DIAMOND_SWORD));
+        var jump = new com.destroystokyo.paper.event.player.PlayerJumpEvent(player,
+            player.getLocation(), player.getLocation().add(0, .42, 0));
+        server.getPluginManager().callEvent(jump);
+        assertTrue(jump.isCancelled());
+        click(); // Switching equipment cannot start a second ability in the remaining stun.
+        assertTrue(player.swings.isEmpty());
+        assertEquals(0, player.getWalkSpeed());
+        server.getScheduler().performTicks(29);
+        assertEquals(0, player.getWalkSpeed());
+        server.getScheduler().performTicks(1);
+        assertEquals(.2f, player.getWalkSpeed());
+    }
+
+    @Test void comboNeverCreatesAVehicleForThePlayerOrAnyObserver() {
+        var observer = new TestPlayer(server);
+        server.addPlayer(observer);
+        observer.teleport(player.getLocation().clone().add(2, 0, 0));
+        startAirCombo();
+        assertNull(player.getVehicle());
+        assertTrue(world.getEntities().stream().noneMatch(entity -> entity instanceof org.bukkit.entity.ArmorStand));
+        assertTrue(observer.canSee((Entity) player));
+        var lateObserver = new TestPlayer(server);
+        server.addPlayer(lateObserver);
+        assertTrue(lateObserver.canSee((Entity) player));
+        server.getScheduler().performTicks(14);
+        assertNull(player.getVehicle());
+        assertTrue(world.getEntities().stream().noneMatch(entity -> entity instanceof org.bukkit.entity.ArmorStand));
+    }
+
+    private void enableDebug() {
+        player.setOp(true);
+        assertTrue(server.dispatchCommand(player, "style debug on"));
+    }
+
+    private String lastActionBar() {
+        net.kyori.adventure.text.Component last = null, message;
+        while ((message = player.nextActionBar()) != null) last = message;
+        return last == null ? null : net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText().serialize(last);
+    }
+
+    @Test void debugDashBarFillsAtActualCooldownAndDisappearsAfterReady() {
+        enableDebug();
+        choose("trickster");
+        click();
+        assertTrue(lastActionBar().contains("▱".repeat(20)));
+        server.getScheduler().performTicks(7);
+        String half = lastActionBar();
+        assertTrue(half.contains("▰".repeat(10) + "▱".repeat(10)));
+        assertFalse(half.contains("ГОТОВО"));
+        click(); // Rejected activation shows a warning without erasing or restarting the bar.
+        assertTrue(lastActionBar().contains("▰".repeat(10) + "▱".repeat(10)));
+        server.getScheduler().performTicks(7);
+        String ready = lastActionBar();
+        assertTrue(ready.contains("ГОТОВО"));
+        assertFalse(ready.contains("восстановление"));
+        server.getScheduler().performTicks(20);
+        assertEquals("", lastActionBar());
+        click();
+        assertTrue(lastActionBar().contains("▱".repeat(20)));
+    }
+
+    @Test void debugAxeBarWaitsForLandingThenTracksStunEvenAfterSwitchingItem() {
+        enableDebug();
+        startAxe(false);
+        assertTrue(lastActionBar().contains("до приземления"));
+        server.getScheduler().performTicks(8);
+        assertTrue(lastActionBar().contains("до приземления"));
+        completeAxeLanding();
+        assertTrue(lastActionBar().contains("▱".repeat(20)));
+        player.getInventory().setItemInMainHand(ItemStack.of(Material.DIAMOND_SWORD));
+        server.getScheduler().performTicks(15);
+        assertTrue(lastActionBar().contains("▰".repeat(10) + "▱".repeat(10)));
+        assertEquals(0, player.getWalkSpeed());
+        server.getScheduler().performTicks(15);
+        assertTrue(lastActionBar().contains("ГОТОВО"));
+        assertEquals(.2f, player.getWalkSpeed());
+    }
+
+    @Test void debugComboBarIncludesRecoveryAndOffStopsAllUpdates() {
+        enableDebug();
+        startAirCombo();
+        assertTrue(lastActionBar().contains("Два меча"));
+        server.getScheduler().performTicks(14);
+        assertTrue(player.hasGravity());
+        String afterCombo = lastActionBar();
+        assertTrue(afterCombo.contains("1.5 с"));
+        assertFalse(afterCombo.contains("ГОТОВО"));
+        server.getScheduler().performTicks(30);
+        assertTrue(lastActionBar().contains("ГОТОВО"));
+        server.dispatchCommand(player, "style debug off");
+        assertEquals("", lastActionBar());
+        server.getScheduler().performTicks(25);
+        assertNull(lastActionBar());
+    }
+
+    @Test void debugCanBeEnabledDuringCooldownAndStyleSwitchKeepsOriginalTimer() {
+        choose("trickster");
+        click();
+        server.getScheduler().performTicks(4);
+        assertNull(lastActionBar());
+        enableDebug();
+        server.getScheduler().performTicks(1);
+        assertTrue(lastActionBar().contains("Trickster"));
+        choose("off");
+        assertEquals("", lastActionBar());
+        server.getScheduler().performTicks(2);
+        choose("trickster");
+        assertTrue(lastActionBar().contains("▰".repeat(10) + "▱".repeat(10)));
+    }
+
+    @Test void debugSingleSwordReachesReadyAtItsActualTwentyTickCooldown() {
+        enableDebug();
+        world.aimed = targetAt(0, 65, 2);
+        choose("swordmaster");
+        click();
+        assertTrue(lastActionBar().contains("Меч ["));
+        server.getScheduler().performTicks(19);
+        assertFalse(lastActionBar().contains("ГОТОВО"));
+        server.getScheduler().performTicks(1);
+        assertTrue(lastActionBar().contains("ГОТОВО"));
+    }
+
+    @Test void debugRoyalguardWaitsForReleaseThenTracksItsRecovery() {
+        enableDebug();
+        choose("royalguard");
+        click();
+        assertTrue(lastActionBar().contains("Royalguard · блок"));
+        server.getScheduler().performTicks(5);
+        assertFalse(lastActionBar().contains("ГОТОВО"));
+        plugin.release(new io.papermc.paper.event.player.PlayerStopUsingItemEvent(player,
+            player.getInventory().getItemInMainHand(), 5));
+        assertTrue(lastActionBar().contains("▱".repeat(20)));
+        server.getScheduler().performTicks(1);
+        assertTrue(lastActionBar().contains("ГОТОВО"));
+        assertEquals(.2f, player.getWalkSpeed());
+    }
+
+    @Test void groundedComboDoesNotEnableFlightOrCreateAPassengerPose() {
+        int updates = player.flightUpdates;
+        startCombo(true);
+        assertNull(player.getVehicle());
+        assertFalse(player.isFlying());
+        assertFalse(player.getAllowFlight());
+        assertEquals(0, player.getWalkSpeed());
+        server.getScheduler().performTicks(13);
+        assertEquals(updates, player.flightUpdates);
+        assertFalse(player.isFlying());
+        server.getScheduler().performTicks(1);
+        assertFalse(player.getAllowFlight());
+        assertEquals(.2f, player.getWalkSpeed());
+    }
+
+    @Test void groundedComboSwitchesToZeroSpeedFlightIfItBecomesAirborne() {
+        startCombo(true);
+        assertFalse(player.isFlying());
+        player.setOnGround(false); // e.g. a supporting block was removed while hovering.
+        server.getScheduler().performTicks(1);
+        assertTrue(player.isFlying());
+        assertEquals(0, player.getFlySpeed());
+        assertNull(player.getVehicle());
+        player.setOnGround(true);
+        server.getScheduler().performTicks(1);
+        assertFalse(player.isFlying());
+        assertEquals(0, player.getWalkSpeed());
+        server.getScheduler().performTicks(12);
+        assertFalse(player.isFlying());
+        assertFalse(player.getAllowFlight());
+    }
+
+    @Test void hoveringRestoresAnExistingFlightPermissionAndCustomFlightSpeed() {
+        player.setAllowFlight(true);
+        player.setFlySpeed(.35f);
+        startAirCombo();
+        assertTrue(player.isFlying());
+        assertEquals(0, player.getFlySpeed());
+        server.getScheduler().performTicks(14);
+        assertTrue(player.getAllowFlight());
+        assertFalse(player.isFlying());
+        assertEquals(.35f, player.getFlySpeed());
+        assertFalse(player.getPersistentDataContainer().has(new NamespacedKey(plugin, "combo_original_fly_speed")));
+    }
+
+    @Test void quitDuringHoverRestoresFlightAndGravityWithoutAPositionChange() {
+        player.setFlySpeed(.3f);
+        startAirCombo();
+        Location before = player.getLocation();
+        plugin.quit(new org.bukkit.event.player.PlayerQuitEvent(player, (String) null));
+        assertFalse(player.isFlying());
+        assertFalse(player.getAllowFlight());
+        assertEquals(.3f, player.getFlySpeed());
+        assertTrue(player.hasGravity());
+        assertEquals(.2f, player.getWalkSpeed());
+        assertEquals(before, player.getLocation());
+    }
+
+    @Test void persistedHoverAbilitiesCanBeRecoveredAfterTheControllerIsLost() {
+        player.setOnGround(false);
+        player.setFlySpeed(.25f);
+        player.setFallDistance(11);
+        var interrupted = new ComboHover(plugin);
+        assertTrue(interrupted.begin(player));
+        assertTrue(player.isFlying());
+        player.setFallDistance(0);
+        var recovered = new ComboHover(plugin);
+        recovered.restore(player);
+        assertFalse(player.isFlying());
+        assertFalse(player.getAllowFlight());
+        assertEquals(.25f, player.getFlySpeed());
+        assertEquals(11, player.getFallDistance());
+        recovered.restore(player);
+        assertEquals(.25f, player.getFlySpeed());
+        assertFalse(player.getPersistentDataContainer().has(new NamespacedKey(plugin, "combo_original_allow_flight")));
+    }
+
+    static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> blockPriorityCases() {
+        return java.util.stream.Stream.of("trickster", "royalguard", "swordmaster")
+            .flatMap(style -> java.util.stream.Stream.of(Material.AIR, Material.WOODEN_SWORD, Material.IRON_AXE)
+                .filter(item -> !style.equals("swordmaster") || item != Material.AIR)
+                .map(item -> org.junit.jupiter.params.provider.Arguments.of(style, item)));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.MethodSource("blockPriorityCases")
+    void functionalBlocksHavePriorityAcrossStylesItemsAndSneaking(String style, Material item) {
+        player.getInventory().setItemInMainHand(item == Material.AIR ? ItemStack.empty() : ItemStack.of(item));
+        choose(style);
+        var block = world.getBlockAt(0, 65, 1);
+        int velocityUpdates = player.velocityUpdates;
+        for (Material type : java.util.List.of(Material.CHEST, Material.ENDER_CHEST, Material.BARREL,
+            Material.CRAFTING_TABLE, Material.FURNACE, Material.OAK_DOOR, Material.OAK_TRAPDOOR,
+            Material.STONE_BUTTON, Material.LEVER, Material.ANVIL, Material.OAK_SIGN)) {
+            block.setType(type);
+            for (boolean sneak : new boolean[]{false, true}) {
+                player.setSneaking(sneak);
+                var event = new PlayerInteractEvent(player, Action.RIGHT_CLICK_BLOCK,
+                    player.getInventory().getItemInMainHand(), block, org.bukkit.block.BlockFace.NORTH, EquipmentSlot.HAND);
+                Event.Result nativePermission = event.useInteractedBlock();
+                server.getPluginManager().callEvent(event);
+                assertEquals(nativePermission, event.useInteractedBlock(), type + " must keep its native block action");
+                assertEquals(Event.Result.DENY, event.useItemInHand(), type + " must not start native sword holding");
+                assertEquals(velocityUpdates, player.velocityUpdates);
+                assertEquals(.2f, player.getWalkSpeed());
+                assertFalse(hit().isCancelled());
+                assertTrue(player.swings.isEmpty());
+            }
+        }
+        // None of those clicks must spend a cooldown or an empty-hand press heartbeat.
+        player.setSneaking(false);
+        if (style.equals("swordmaster") && item == Material.WOODEN_SWORD) world.aimed = targetAt(0, 65, 2);
+        click();
+        if (style.equals("royalguard")) assertEquals(0, player.getWalkSpeed());
+        else if (style.equals("trickster")) assertTrue(hit().isCancelled());
+        else if (item == Material.IRON_AXE) assertTrue(player.getVelocity().getY() > 0);
+        else assertTrue(world.aimed.getVelocity().getY() > 0);
+    }
+
+    @Test void functionalBlockPriorityPreservesProtectionDenialsForBothHands() {
+        choose("trickster");
+        var block = world.getBlockAt(0, 65, 1);
+        block.setType(Material.CHEST);
+        for (EquipmentSlot hand : java.util.List.of(EquipmentSlot.HAND, EquipmentSlot.OFF_HAND)) {
+            var event = new PlayerInteractEvent(player, Action.RIGHT_CLICK_BLOCK,
+                player.getInventory().getItemInMainHand(), block, org.bukkit.block.BlockFace.NORTH, hand);
+            event.setUseInteractedBlock(Event.Result.DENY);
+            event.setUseItemInHand(Event.Result.DENY);
+            server.getPluginManager().callEvent(event);
+            assertEquals(Event.Result.DENY, event.useInteractedBlock());
+            assertEquals(Event.Result.DENY, event.useItemInHand());
+            assertFalse(hit().isCancelled());
+            assertEquals(new Vector(), player.getVelocity());
+        }
+    }
+
+    @Test void airUseFallbackWhileAimingAtFunctionalBlockCannotTriggerTheStyle() {
+        choose("trickster");
+        var block = world.getBlockAt(0, 65, 1);
+        block.setType(Material.CRAFTING_TABLE);
+        world.aimedBlock = block;
+        click();
+        assertFalse(hit().isCancelled());
+        assertEquals(new Vector(), player.getVelocity());
+        world.aimedBlock = null;
+        click();
+        assertTrue(hit().isCancelled());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"trickster", "royalguard"})
+    void staleEmptyHandSensorCannotActivateAbilityAfterTurningToFunctionalBlock(String style) {
+        player.getInventory().setItemInMainHand(ItemStack.empty());
+        choose(style);
+        server.getScheduler().performTicks(1);
+        Interaction stale = sensor();
+        var block = world.getBlockAt(0, 65, 1);
+        block.setType(Material.CHEST);
+        world.aimedBlock = block; // Camera turned before the next sensor update.
+        sensorClick(stale);
+        assertFalse(stale.isValid());
+        assertFalse(hit().isCancelled());
+        assertEquals(.2f, player.getWalkSpeed());
+        assertEquals(new Vector(), player.getVelocity());
+        world.aimedBlock = null;
+        click();
+        if (style.equals("royalguard")) assertEquals(0, player.getWalkSpeed());
+        else assertTrue(hit().isCancelled());
+    }
+
+    @Test void ordinaryStoneBlockStillAllowsCombatActivation() {
+        choose("trickster");
+        var block = world.getBlockAt(0, 65, 1);
+        block.setType(Material.STONE);
+        var event = new PlayerInteractEvent(player, Action.RIGHT_CLICK_BLOCK,
+            player.getInventory().getItemInMainHand(), block, org.bukkit.block.BlockFace.NORTH, EquipmentSlot.HAND);
+        server.getPluginManager().callEvent(event);
+        assertEquals(Event.Result.DENY, event.useInteractedBlock());
+        assertTrue(hit().isCancelled());
+        assertTrue(player.getVelocity().getZ() > 0);
     }
 }

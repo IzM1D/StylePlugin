@@ -22,18 +22,18 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockbukkit.mockbukkit.MockBukkit;
 import org.mockbukkit.mockbukkit.ServerMock;
-import org.mockbukkit.mockbukkit.entity.PlayerMock;
 
 @SuppressWarnings("deprecation")
 class PluginTest {
     ServerMock server;
     DmcStylesPlugin plugin;
-    PlayerMock player;
+    MovementPlayerMock player;
 
     @BeforeEach void start() {
         server = MockBukkit.mock();
         plugin = MockBukkit.load(DmcStylesPlugin.class);
-        player = server.addPlayer();
+        player = new MovementPlayerMock(server, "Fighter");
+        server.addPlayer(player);
         player.setOnGround(true);
         player.getInventory().setItemInMainHand(ItemStack.of(Material.WOODEN_SWORD));
     }
@@ -85,7 +85,7 @@ class PluginTest {
         select("royalguard");
         assertEquals(Event.Result.DENY, click().useItemInHand());
         PlayerMoveEvent movement = new PlayerMoveEvent(player, player.getLocation(), player.getLocation().add(1, 0, 0));
-        plugin.move(movement);
+        server.getPluginManager().callEvent(movement);
         assertNotEquals(movement.getFrom().getX(), movement.getTo().getX());
     }
 
@@ -95,11 +95,12 @@ class PluginTest {
         Location desired = player.getLocation().add(1, 0, 1);
         desired.setYaw(75);
         PlayerMoveEvent movement = new PlayerMoveEvent(player, player.getLocation(), desired);
-        plugin.move(movement);
-        assertTrue(movement.isCancelled());
-        assertEquals(75, movement.getFrom().getYaw());
-        assertEquals(player.getAttribute(org.bukkit.attribute.Attribute.MOVEMENT_SPEED).getBaseValue(),
-            player.getAttribute(org.bukkit.attribute.Attribute.MOVEMENT_SPEED).getValue());
+        server.getPluginManager().callEvent(movement);
+        assertFalse(movement.isCancelled());
+        assertEquals(desired, movement.getTo());
+        assertEquals(75, movement.getTo().getYaw());
+        assertEquals(0, player.getWalkSpeed());
+        assertEquals(0, player.getAttribute(org.bukkit.attribute.Attribute.MOVEMENT_SPEED).getValue());
         select("trickster");
         assertTrue(player.getPersistentDataContainer().get(new org.bukkit.NamespacedKey(plugin, "style"),
             org.bukkit.persistence.PersistentDataType.STRING).equals("ROYALGUARD"));
@@ -153,8 +154,10 @@ class PluginTest {
 
     private boolean movementFrozen() {
         PlayerMoveEvent movement = new PlayerMoveEvent(player, player.getLocation(), player.getLocation().add(1, 0, 0));
-        plugin.move(movement);
-        return movement.isCancelled();
+        server.getPluginManager().callEvent(movement);
+        assertFalse(movement.isCancelled());
+        return player.getWalkSpeed() == 0
+            && player.getAttribute(org.bukkit.attribute.Attribute.MOVEMENT_SPEED).getValue() == 0;
     }
 
     @Test void releasingDuringStartupStillPaysStartupAndRecoveryAndHasNoParry() {
@@ -217,12 +220,12 @@ class PluginTest {
         assertEquals(0, player.getVelocity().getX());
         server.getScheduler().performTicks(1);
         PlayerMoveEvent falling = new PlayerMoveEvent(player, player.getLocation(), player.getLocation().add(0, -.7, 0));
-        plugin.move(falling);
+        server.getPluginManager().callEvent(falling);
         assertFalse(falling.isCancelled());
         assertEquals(6, player.getFallDistance());
         assertEquals(-.7, player.getVelocity().getY());
         plugin.release(new PlayerStopUsingItemEvent(player, player.getInventory().getItemInMainHand(), 1));
-        plugin.move(falling);
+        server.getPluginManager().callEvent(falling);
         assertFalse(falling.isCancelled());
     }
 

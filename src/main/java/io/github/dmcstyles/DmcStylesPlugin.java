@@ -57,7 +57,7 @@ import org.bukkit.event.player.PlayerInteractAtEntityEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerItemHeldEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
-import org.bukkit.event.player.PlayerMoveEvent;
+import org.bukkit.event.player.PlayerGameModeChangeEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerSwapHandItemsEvent;
 import org.bukkit.event.player.PlayerTeleportEvent;
@@ -77,7 +77,8 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
     private Settings settings;
     private long tick;
     private PendingHit pendingHit;
-    private NamespacedKey movementLockKey;
+    private MovementLock movementLock;
+    private ComboHover comboHover;
     private EmptyHandInput emptyHandInput;
     private boolean debug;
     private NamespacedKey comboGravityKey;
@@ -99,14 +100,22 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         settings = Settings.load(getConfig());
         debug = getConfig().getBoolean("debug", false);
         styleKey = new NamespacedKey(this, "style");
-        movementLockKey = new NamespacedKey(this, "movement_lock");
+        movementLock = new MovementLock(this);
+        comboHover = new ComboHover(this);
         comboGravityKey = new NamespacedKey(this, "combo_original_gravity");
         items = new StyleItems(this);
         emptyHandInput = new EmptyHandInput(this);
         Objects.requireNonNull(getCommand("style")).setExecutor(this);
         Objects.requireNonNull(getCommand("style")).setTabCompleter(this);
         Bukkit.getPluginManager().registerEvents(this, this);
-        for (Player p : Bukkit.getOnlinePlayers()) { items.restoreInventory(p); restoreComboGravity(p); state(p); }
+        Bukkit.getPluginManager().registerEvents(comboHover, this);
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            items.restoreInventory(p);
+            restoreComboGravity(p);
+            comboHover.restore(p);
+            movementLock.update(p, false);
+            state(p);
+        }
         Bukkit.getScheduler().runTaskTimer(this, this::advance, 1, 1);
         getLogger().info("DMC Styles test build enabled for Paper 26.3. /style <royalguard|trickster|swordmaster>");
     }
@@ -117,7 +126,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
             endCombo(p, state(p));
             if (items.prepared(p.getInventory().getItemInMainHand())) p.clearActiveItem();
             items.restoreInventory(p);
-            synchronizeMovementLock(p, state(p), false);
+            movementLock.update(p, false);
         }
         states.clear();
         emptyHandInput.close();
@@ -140,10 +149,10 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
             items.synchronize(p, s.style == Style.ROYALGUARD && p.hasPermission("dmcstyles.use"));
             if (s.guardHeld && (!offhandAllowed(p, s.style) || !p.hasPermission("dmcstyles.use"))) endGuard(p, s);
             if (s.guardHeld && s.emptyHandGuard && tick >= s.emptyHandUntil) endGuard(p, s);
-            synchronizeMovementLock(p, s, s.frozen(tick));
-            if (s.hovering()) p.setVelocity(new Vector());
-            else if (s.frozen(tick)) stopHorizontalMotion(p);
-            else s.anchor = null;
+            movementLock.update(p, s.frozen(tick));
+            // Ground input is stopped on the client. Air strafing is independent of walking
+            // speed; Royalguard still damps X/Z there while preserving natural vertical motion.
+            if (s.frozen(tick) && !s.hovering() && !p.isOnGround()) stopHorizontalMotion(p);
             if (s.guardHeld && tick % 3 == 0) guardParticles(p, false);
             if (s.dashStart >= 0) advanceDash(p, s);
             if (s.comboStart >= 0) advanceCombo(p, s);
@@ -152,6 +161,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
                 && p.getInventory().getItemInMainHand().isEmpty() && offhandAllowed(p, s.style)
                 && p.hasPermission("dmcstyles.use") && !p.isInsideVehicle() && !p.isFlying()
                 && p.getGameMode() != GameMode.SPECTATOR);
+            renderDebugBar(p, s);
         }
     }
 
@@ -162,7 +172,39 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
     }
 
     private void actionBar(Player p, Component message) {
-        if (debug) p.sendActionBar(message);
+        if (!debug) return;
+        PlayerState s = state(p);
+        s.debugMessage = message;
+        CooldownDisplay cooldown = s.cooldowns.get(s.style);
+        s.debugMessageUntil = cooldown == null ? tick + 20 : cooldown.messageUntil(tick);
+        renderDebugBar(p, s);
+    }
+
+    private void renderDebugBar(Player p, PlayerState s) {
+        if (!debug) return;
+        CooldownDisplay cooldown = s.cooldowns.get(s.style);
+        Component bar = cooldown == null ? null : cooldown.render(tick);
+        if (s.debugMessage != null && tick < s.debugMessageUntil) {
+            bar = bar == null ? s.debugMessage : bar.append(Component.text("  ·  ", NamedTextColor.DARK_GRAY))
+                .append(s.debugMessage);
+        }
+        if (bar != null) {
+            p.sendActionBar(bar);
+            s.debugBarVisible = true;
+        } else if (s.debugBarVisible) {
+            p.sendActionBar(Component.empty());
+            s.debugBarVisible = false;
+        }
+    }
+
+    private void clearDebugBars() {
+        for (Player player : Bukkit.getOnlinePlayers()) {
+            PlayerState s = state(player);
+            s.debugMessage = null;
+            s.debugMessageUntil = 0;
+            s.debugBarVisible = false;
+            player.sendActionBar(Component.empty());
+        }
     }
 
     private void message(CommandSender sender, String text) {
@@ -174,7 +216,8 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
     }
 
     private void stopHorizontalMotion(Player p) {
-        p.setVelocity(new Vector(0, p.getVelocity().getY(), 0));
+        Vector velocity = p.getVelocity();
+        if (velocity.getX() != 0 || velocity.getZ() != 0) p.setVelocity(velocity.setX(0).setZ(0));
     }
 
     private boolean offhandAllowed(Player p, Style style) {
@@ -209,9 +252,9 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
                 s.guardStart = tick;
                 s.guardExitUntil = 0;
                 s.emptyHandGuard = main.isEmpty();
-                s.anchor = p.getLocation();
                 stopHorizontalMotion(p);
-                synchronizeMovementLock(p, s, true);
+                movementLock.update(p, true);
+                s.cooldown(Style.ROYALGUARD).waiting("Royalguard", "блок");
                 actionBar(p, Component.text("Royalguard: подготовка", NamedTextColor.GOLD));
                 return true;
             }
@@ -220,9 +263,11 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
                 if (p.isGliding()) p.setGliding(false);
                 s.dashStart = tick;
                 s.dashReady = CombatRules.dashReadyAt(tick, settings.dashDuration(), settings.dashCooldown());
+                s.cooldown(Style.TRICKSTER).start("Trickster", tick, s.dashReady);
                 s.dashDirection = dashDirection(p);
                 applyDashImpulse(p, s);
                 p.getWorld().playSound(p.getLocation(), Sound.ENTITY_PLAYER_ATTACK_SWEEP, .7f, 1.7f);
+                renderDebugBar(p, s);
                 return true;
             }
             case SWORDMASTER -> {
@@ -230,6 +275,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
                 if (StyleItems.sword(main) && StyleItems.sword(p.getInventory().getItemInOffHand())) {
                     LivingEntity firstTarget = target(p);
                     if (firstTarget == null) { feedback(p, s, "Цель должна быть под прицелом в досягаемости меча"); return false; }
+                    if (!comboHover.begin(p)) { feedback(p, s, "Не удалось зафиксировать игрока для серии"); return false; }
                     s.comboStart = tick;
                     s.comboIndex = 0;
                     s.comboHits = 0;
@@ -237,19 +283,21 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
                     s.mainSnapshot = main.clone();
                     s.offSnapshot = p.getInventory().getItemInOffHand().clone();
                     s.swordReady = tick + settings.dualDuration() + settings.dualCooldown();
-                    s.anchor = p.getLocation();
+                    s.cooldown(Style.SWORDMASTER).start("Два меча", tick, s.swordReady);
                     p.getPersistentDataContainer().set(comboGravityKey, PersistentDataType.BYTE, (byte) (p.hasGravity() ? 1 : 0));
                     p.setGravity(false);
                     p.setVelocity(new Vector());
-                    synchronizeMovementLock(p, s, true);
+                    movementLock.update(p, true);
                     p.clearActiveItem();
                     advanceCombo(p, s);
+                    renderDebugBar(p, s);
                     return true;
                 }
                 if (StyleItems.sword(main)) {
                     LivingEntity victim = target(p);
                     if (victim == null) { feedback(p, s, "Цель должна быть под прицелом в досягаемости меча"); return false; }
                     s.swordReady = tick + settings.launcherCooldown();
+                    s.cooldown(Style.SWORDMASTER).start("Меч", tick, s.swordReady);
                     p.swingMainHand();
                     if (strike(p, victim, main, settings.launcherDamage())) {
                         WeaponWear.apply(p, EquipmentSlot.HAND, settings.launcherWear());
@@ -261,19 +309,22 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
                         }
                         victim.getWorld().spawnParticle(Particle.SWEEP_ATTACK, victim.getLocation().add(0, 1, 0), 1);
                     }
+                    renderDebugBar(p, s);
                     return true;
                 }
                 if (StyleItems.axe(main)) {
-                    if (!p.isOnGround() || p.isGliding() || p.isInWater()) {
-                        feedback(p, s, "Удар топором начинается с земли"); return false;
+                    if (p.isGliding() || p.isInWater()) {
+                        feedback(p, s, "Удар топором недоступен в воде или на элитре"); return false;
                     }
                     s.axeStart = tick;
-                    s.leftGround = false;
+                    s.leftGround = !p.isOnGround();
+                    s.cooldown(Style.SWORDMASTER).waiting("Топор", "до приземления");
                     s.mainSnapshot = main.clone();
                     Vector motion = p.getVelocity();
                     motion.setY(launchVelocity(p, settings.axeHeight()));
                     p.setVelocity(motion);
                     p.swingMainHand();
+                    renderDebugBar(p, s);
                     return true;
                 }
                 feedback(p, s, "Swordmaster: нужен меч или топор");
@@ -288,7 +339,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         s.guardHeld = false;
         s.emptyHandGuard = false;
         s.guardExitUntil = Math.max(tick, s.guardStart + settings.guardPrepare()) + settings.guardRecovery();
-        if (s.anchor == null) s.anchor = p.getLocation();
+        s.cooldown(Style.ROYALGUARD).start("Royalguard", tick, s.guardExitUntil);
         actionBar(p, Component.text("Royalguard: выход из блока", NamedTextColor.GRAY));
     }
 
@@ -326,6 +377,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
     }
 
     private void advanceCombo(Player p, PlayerState s) {
+        if (!comboHover.update(p)) { endCombo(p, s); return; }
         if (!sameEquipment(p, s, true)) { endCombo(p, s); return; }
         int[] offsets = CombatRules.comboOffsets(settings.dualDuration());
         while (s.comboIndex < offsets.length && tick >= s.comboStart + offsets[s.comboIndex]) {
@@ -356,8 +408,9 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
 
     private void endCombo(Player p, PlayerState s) {
         s.comboStart = -1;
+        comboHover.restore(p);
         restoreComboGravity(p);
-        synchronizeMovementLock(p, s, s.frozen(tick));
+        movementLock.update(p, s.frozen(tick));
     }
 
     private void restoreComboGravity(Player p) {
@@ -377,9 +430,9 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
             s.axeStart = -1;
             s.fallSafeUntil = tick + 2;
             s.stunUntil = tick + settings.axeStun();
-            s.anchor = p.getLocation();
+            s.cooldown(Style.SWORDMASTER).start("Топор", tick, s.stunUntil);
             p.setVelocity(new Vector());
-            synchronizeMovementLock(p, s, true);
+            movementLock.update(p, true);
             int candidates = 0, hits = 0;
             if (sameEquipment(p, s, false)) {
                 Location center = p.getLocation();
@@ -401,7 +454,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
             // A cancelled velocity or a fall into the void must not grant permanent fall protection.
             s.axeStart = -1;
             s.stunUntil = tick + settings.axeStun();
-            s.anchor = p.getLocation();
+            s.cooldown(Style.SWORDMASTER).start("Топор", tick, s.stunUntil);
         }
     }
 
@@ -574,6 +627,14 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         boolean empty = p.getInventory().getItemInMainHand().isEmpty();
         if (s.style == Style.OFF || (!items.supported(p.getInventory().getItemInMainHand())
             && !(empty && emptyHandStyle(s.style) && settings.emptyHandEnabled()))) return;
+        if (BlockInteractionPriority.functional(e.getClickedBlock())
+            || (e.getAction() == Action.RIGHT_CLICK_AIR && BlockInteractionPriority.aimedAt(p))) {
+            // Leave block permissions (including protection-plugin DENY) untouched. Suppress
+            // the item's native hold action too, so a prepared Royalguard sword cannot raise.
+            emptyHandInput.remove(p);
+            e.setUseItemInHand(Event.Result.DENY);
+            return;
+        }
         // Respect protection plugins that explicitly deny a clicked block interaction.
         if (!empty && e.getAction() == Action.RIGHT_CLICK_BLOCK && e.useItemInHand() == Event.Result.DENY) return;
         e.setUseInteractedBlock(Event.Result.DENY);
@@ -617,55 +678,15 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
     private void emptyHandPress(Player p) {
         PlayerState s = state(p);
         if (!settings.emptyHandEnabled() || !emptyHandStyle(s.style) || !p.getInventory().getItemInMainHand().isEmpty()) return;
+        // A fast camera turn can hit the previous tick's private sensor. Recheck the actual
+        // block aim before updating the heartbeat or spending an ability cooldown.
+        if (BlockInteractionPriority.aimedAt(p)) { emptyHandInput.remove(p); return; }
         boolean newPress = tick >= s.emptyHandUntil;
         s.emptyHandUntil = tick + settings.emptyHandReleaseGrace();
         if (newPress) activate(p);
     }
 
     @EventHandler public void release(PlayerStopUsingItemEvent e) { endGuard(e.getPlayer(), state(e.getPlayer())); }
-
-    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
-    public void move(PlayerMoveEvent e) {
-        if (e instanceof PlayerTeleportEvent) return;
-        PlayerState s = state(e.getPlayer());
-        if (s.hovering() && e.hasChangedPosition()) {
-            Location fixed = (s.anchor == null ? e.getFrom() : s.anchor).clone();
-            fixed.setYaw(e.getTo().getYaw());
-            fixed.setPitch(e.getTo().getPitch());
-            e.setFrom(fixed);
-            e.setCancelled(true);
-            return;
-        }
-        boolean horizontal = e.getFrom().getX() != e.getTo().getX() || e.getFrom().getZ() != e.getTo().getZ();
-        if (s.frozen(tick) && horizontal && e.getPlayer().isOnGround()
-            && e.getTo().getY() >= e.getFrom().getY()) {
-            Location fixed = e.getFrom().clone();
-            fixed.setYaw(e.getTo().getYaw());
-            fixed.setPitch(e.getTo().getPitch());
-            e.setFrom(fixed);
-            // setTo() causes CraftBukkit to fire a PLUGIN teleport, cancelling the very ability
-            // that froze the player. A cancelled move uses an internal correction, without that event.
-            e.setCancelled(true);
-        }
-        // Do not cancel falling/rising movement: a correction would zero Y velocity or suspend the
-        // player in midair. Jump prevention and zero horizontal velocity inhibit input;
-        // gravity, fall damage and all Trickster motion are left to the normal movement pipeline.
-    }
-
-    private void synchronizeMovementLock(Player p, PlayerState s, boolean locked) {
-        // Movement speed feeds the vanilla camera's FOV calculation. Do not lower it for stuns.
-        // Clean up our older speed modifier; position/velocity locks enforce the movement ban.
-        AttributeInstance speed = p.getAttribute(Attribute.MOVEMENT_SPEED);
-        if (speed != null && speed.getModifier(movementLockKey) != null) speed.removeModifier(movementLockKey);
-        AttributeInstance jump = p.getAttribute(Attribute.JUMP_STRENGTH);
-        if (jump != null) {
-            AttributeModifier existing = jump.getModifier(movementLockKey);
-            if (locked && existing == null) jump.addTransientModifier(new AttributeModifier(movementLockKey,
-                -1, AttributeModifier.Operation.MULTIPLY_SCALAR_1));
-            else if (!locked && existing != null) jump.removeModifier(existing);
-        }
-        s.movementLocked = locked;
-    }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void jump(PlayerJumpEvent e) {
@@ -696,40 +717,40 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         PlayerState s = state(e.getPlayer());
         if (s.guardHeld) endGuard(e.getPlayer(), s);
         endCombo(e.getPlayer(), s);
+        if (s.axeStart >= 0) s.cooldown(Style.SWORDMASTER).start("Топор", tick, Math.max(tick, s.swordReady));
         s.dashStart = s.axeStart = -1;
-        s.anchor = e.getTo().clone();
         // Cooldowns and stun survive a teleport; it cannot finish an axe slam remotely.
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void held(PlayerItemHeldEvent e) {
-        if (state(e.getPlayer()).busy(tick)) e.setCancelled(true);
+        if (state(e.getPlayer()).equipmentLocked(tick)) e.setCancelled(true);
         else { e.getPlayer().clearActiveItem(); items.restoreInventory(e.getPlayer()); }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void swap(PlayerSwapHandItemsEvent e) {
-        if (state(e.getPlayer()).busy(tick)) e.setCancelled(true);
+        if (state(e.getPlayer()).equipmentLocked(tick)) e.setCancelled(true);
         else { items.restore(e.getMainHandItem()); items.restore(e.getOffHandItem()); }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void drop(PlayerDropItemEvent e) {
-        if (state(e.getPlayer()).busy(tick)) e.setCancelled(true);
+        if (state(e.getPlayer()).equipmentLocked(tick)) e.setCancelled(true);
         else items.restore(e.getItemDrop().getItemStack());
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void inventoryClick(InventoryClickEvent e) {
         if (!(e.getWhoClicked() instanceof Player p)) return;
-        if (state(p).busy(tick)) e.setCancelled(true);
+        if (state(p).equipmentLocked(tick)) e.setCancelled(true);
         else { items.restoreInventory(p); items.restore(e.getCurrentItem()); items.restore(e.getCursor()); }
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void inventoryDrag(InventoryDragEvent e) {
         if (!(e.getWhoClicked() instanceof Player p)) return;
-        if (state(p).busy(tick)) e.setCancelled(true);
+        if (state(p).equipmentLocked(tick)) e.setCancelled(true);
         else { items.restoreInventory(p); items.restore(e.getOldCursor()); }
     }
 
@@ -739,21 +760,33 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void pickup(EntityPickupItemEvent e) { items.restore(e.getItem().getItemStack()); }
 
-    @EventHandler public void join(PlayerJoinEvent e) { items.restoreInventory(e.getPlayer()); restoreComboGravity(e.getPlayer()); state(e.getPlayer()); }
+    @EventHandler public void join(PlayerJoinEvent e) {
+        items.restoreInventory(e.getPlayer());
+        restoreComboGravity(e.getPlayer());
+        comboHover.restore(e.getPlayer());
+        movementLock.update(e.getPlayer(), false);
+        state(e.getPlayer());
+    }
     @EventHandler public void quit(PlayerQuitEvent e) {
         endCombo(e.getPlayer(), state(e.getPlayer()));
         emptyHandInput.remove(e.getPlayer());
-        synchronizeMovementLock(e.getPlayer(), state(e.getPlayer()), false);
+        movementLock.update(e.getPlayer(), false);
         items.restoreInventory(e.getPlayer());
         states.remove(e.getPlayer().getUniqueId());
     }
     @EventHandler public void death(PlayerDeathEvent e) {
         endCombo(e.getPlayer(), state(e.getPlayer()));
         emptyHandInput.remove(e.getPlayer());
-        synchronizeMovementLock(e.getPlayer(), state(e.getPlayer()), false);
+        movementLock.update(e.getPlayer(), false);
         for (ItemStack item : e.getDrops()) items.restore(item);
         items.restoreInventory(e.getPlayer());
         states.remove(e.getPlayer().getUniqueId());
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void gameMode(PlayerGameModeChangeEvent e) {
+        PlayerState s = state(e.getPlayer());
+        if (s.hovering()) endCombo(e.getPlayer(), s);
     }
 
     @Override public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
@@ -766,7 +799,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
             debug = args[1].equalsIgnoreCase("on");
             getConfig().set("debug", debug);
             saveConfig();
-            if (!debug) for (Player online : Bukkit.getOnlinePlayers()) online.sendActionBar(Component.empty());
+            if (!debug) clearDebugBars();
             message(sender, "DMCStyles debug: " + (debug ? "on" : "off"));
             return true;
         }
@@ -779,7 +812,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
                 reloadConfig(); Settings next = Settings.load(getConfig()); settings = next;
                 boolean previousDebug = debug;
                 debug = getConfig().getBoolean("debug", false);
-                if (previousDebug && !debug) for (Player online : Bukkit.getOnlinePlayers()) online.sendActionBar(Component.empty());
+                if (previousDebug && !debug) clearDebugBars();
                 message(sender, "DMCStyles: конфиг загружен.");
             }
             catch (IllegalArgumentException ex) { message(sender, "Конфиг отклонён: " + ex.getMessage()); getLogger().warning(ex.getMessage()); }
@@ -799,6 +832,8 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         p.clearActiveItem();
         items.restoreInventory(p);
         s.style = selected;
+        s.debugMessage = null;
+        renderDebugBar(p, s);
         p.getPersistentDataContainer().set(styleKey, PersistentDataType.STRING, selected.name());
         s.emptyHandUntil = 0;
         emptyHandInput.remove(p);
