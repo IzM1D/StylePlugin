@@ -1,0 +1,819 @@
+package io.github.dmcstyles;
+
+import io.papermc.paper.datacomponent.DataComponentTypes;
+import io.papermc.paper.datacomponent.item.AttackRange;
+import io.papermc.paper.datacomponent.item.SwingAnimation;
+import io.papermc.paper.event.entity.EntityKnockbackEvent;
+import io.papermc.paper.event.player.PlayerStopUsingItemEvent;
+import io.papermc.paper.event.player.PrePlayerAttackEntityEvent;
+import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.format.NamedTextColor;
+import org.bukkit.Bukkit;
+import org.bukkit.FluidCollisionMode;
+import org.bukkit.GameMode;
+import org.bukkit.Location;
+import org.bukkit.NamespacedKey;
+import org.bukkit.Particle;
+import org.bukkit.Sound;
+import org.bukkit.Tag;
+import org.bukkit.attribute.Attribute;
+import org.bukkit.attribute.AttributeInstance;
+import org.bukkit.attribute.AttributeModifier;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandSender;
+import org.bukkit.command.TabExecutor;
+import org.bukkit.configuration.file.YamlConfiguration;
+import org.bukkit.damage.DamageSource;
+import org.bukkit.damage.DamageType;
+import org.bukkit.enchantments.Enchantment;
+import org.bukkit.entity.Entity;
+import org.bukkit.entity.EntityType;
+import org.bukkit.entity.LivingEntity;
+import org.bukkit.entity.Player;
+import org.bukkit.event.Event;
+import org.bukkit.event.EventHandler;
+import org.bukkit.event.EventPriority;
+import org.bukkit.event.Listener;
+import org.bukkit.event.block.Action;
+import org.bukkit.event.entity.EntityDamageByEntityEvent;
+import org.bukkit.event.entity.EntityDamageEvent;
+import org.bukkit.event.entity.EntityPickupItemEvent;
+import org.bukkit.event.entity.EntityToggleGlideEvent;
+import org.bukkit.event.entity.PlayerDeathEvent;
+import org.bukkit.event.inventory.InventoryClickEvent;
+import org.bukkit.event.inventory.InventoryDragEvent;
+import org.bukkit.event.inventory.InventoryMoveItemEvent;
+import org.bukkit.event.player.PlayerDropItemEvent;
+import org.bukkit.event.player.PlayerInteractEntityEvent;
+import org.bukkit.event.player.PlayerInteractAtEntityEvent;
+import org.bukkit.event.player.PlayerInteractEvent;
+import org.bukkit.event.player.PlayerItemHeldEvent;
+import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerMoveEvent;
+import org.bukkit.event.player.PlayerQuitEvent;
+import org.bukkit.event.player.PlayerSwapHandItemsEvent;
+import org.bukkit.event.player.PlayerTeleportEvent;
+import org.bukkit.inventory.EquipmentSlot;
+import org.bukkit.inventory.ItemStack;
+import org.bukkit.persistence.PersistentDataType;
+import org.bukkit.plugin.java.JavaPlugin;
+import org.bukkit.scoreboard.Team;
+import org.bukkit.util.RayTraceResult;
+import org.bukkit.util.Vector;
+import com.destroystokyo.paper.event.player.PlayerJumpEvent;
+
+public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor {
+    private final Map<UUID, PlayerState> states = new HashMap<>();
+    private StyleItems items;
+    private NamespacedKey styleKey;
+    private Settings settings;
+    private long tick;
+    private PendingHit pendingHit;
+    private NamespacedKey movementLockKey;
+    private EmptyHandInput emptyHandInput;
+    private boolean debug;
+    private NamespacedKey comboGravityKey;
+
+    private static final class PendingHit {
+        final UUID attacker;
+        final UUID victim;
+        boolean landed;
+        PendingHit(Player p, LivingEntity target) { attacker = p.getUniqueId(); victim = target.getUniqueId(); }
+    }
+
+    @Override public void onEnable() {
+        saveDefaultConfig();
+        var storedConfig = YamlConfiguration.loadConfiguration(new java.io.File(getDataFolder(), "config.yml"));
+        if (Settings.migrate(storedConfig)) {
+            try { storedConfig.save(new java.io.File(getDataFolder(), "config.yml")); reloadConfig(); }
+            catch (java.io.IOException ex) { throw new IllegalStateException("Cannot migrate DMCStyles config", ex); }
+        }
+        settings = Settings.load(getConfig());
+        debug = getConfig().getBoolean("debug", false);
+        styleKey = new NamespacedKey(this, "style");
+        movementLockKey = new NamespacedKey(this, "movement_lock");
+        comboGravityKey = new NamespacedKey(this, "combo_original_gravity");
+        items = new StyleItems(this);
+        emptyHandInput = new EmptyHandInput(this);
+        Objects.requireNonNull(getCommand("style")).setExecutor(this);
+        Objects.requireNonNull(getCommand("style")).setTabCompleter(this);
+        Bukkit.getPluginManager().registerEvents(this, this);
+        for (Player p : Bukkit.getOnlinePlayers()) { items.restoreInventory(p); restoreComboGravity(p); state(p); }
+        Bukkit.getScheduler().runTaskTimer(this, this::advance, 1, 1);
+        getLogger().info("DMC Styles test build enabled for Paper 26.3. /style <royalguard|trickster|swordmaster>");
+    }
+
+    @Override public void onDisable() {
+        if (items == null) return;
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            endCombo(p, state(p));
+            if (items.prepared(p.getInventory().getItemInMainHand())) p.clearActiveItem();
+            items.restoreInventory(p);
+            synchronizeMovementLock(p, state(p), false);
+        }
+        states.clear();
+        emptyHandInput.close();
+    }
+
+    private PlayerState state(Player p) {
+        return states.computeIfAbsent(p.getUniqueId(), ignored -> {
+            PlayerState s = new PlayerState();
+            Style saved = Style.parse(p.getPersistentDataContainer().getOrDefault(styleKey, PersistentDataType.STRING, "off"));
+            s.style = saved == null ? Style.OFF : saved;
+            return s;
+        });
+    }
+
+    private void advance() {
+        tick++;
+        for (Player p : Bukkit.getOnlinePlayers()) {
+            PlayerState s = state(p);
+            if (p.isDead()) continue;
+            items.synchronize(p, s.style == Style.ROYALGUARD && p.hasPermission("dmcstyles.use"));
+            if (s.guardHeld && (!offhandAllowed(p, s.style) || !p.hasPermission("dmcstyles.use"))) endGuard(p, s);
+            if (s.guardHeld && s.emptyHandGuard && tick >= s.emptyHandUntil) endGuard(p, s);
+            synchronizeMovementLock(p, s, s.frozen(tick));
+            if (s.hovering()) p.setVelocity(new Vector());
+            else if (s.frozen(tick)) stopHorizontalMotion(p);
+            else s.anchor = null;
+            if (s.guardHeld && tick % 3 == 0) guardParticles(p, false);
+            if (s.dashStart >= 0) advanceDash(p, s);
+            if (s.comboStart >= 0) advanceCombo(p, s);
+            if (s.axeStart >= 0) advanceAxe(p, s);
+            emptyHandInput.update(p, settings.emptyHandEnabled() && emptyHandStyle(s.style)
+                && p.getInventory().getItemInMainHand().isEmpty() && offhandAllowed(p, s.style)
+                && p.hasPermission("dmcstyles.use") && !p.isInsideVehicle() && !p.isFlying()
+                && p.getGameMode() != GameMode.SPECTATOR);
+        }
+    }
+
+    private void feedback(Player p, PlayerState s, String message) {
+        if (!debug || tick < s.feedbackUntil) return;
+        actionBar(p, Component.text(message, NamedTextColor.YELLOW));
+        s.feedbackUntil = tick + 10;
+    }
+
+    private void actionBar(Player p, Component message) {
+        if (debug) p.sendActionBar(message);
+    }
+
+    private void message(CommandSender sender, String text) {
+        if (debug || !(sender instanceof Player)) sender.sendMessage(text);
+    }
+
+    private void message(Player p, Component text) {
+        if (debug) p.sendMessage(text);
+    }
+
+    private void stopHorizontalMotion(Player p) {
+        p.setVelocity(new Vector(0, p.getVelocity().getY(), 0));
+    }
+
+    private boolean offhandAllowed(Player p, Style style) {
+        ItemStack off = p.getInventory().getItemInOffHand();
+        return off.isEmpty() || style == Style.SWORDMASTER && StyleItems.sword(off)
+            && StyleItems.sword(p.getInventory().getItemInMainHand());
+    }
+
+    private boolean activate(Player p) {
+        PlayerState s = state(p);
+        if (s.style == Style.OFF || !p.hasPermission("dmcstyles.use")) return false;
+        if (!offhandAllowed(p, s.style)) {
+            feedback(p, s, "Освободи вторую руку: исключение — два меча в Swordmaster");
+            return false;
+        }
+        ItemStack main = p.getInventory().getItemInMainHand();
+        if (!items.supported(main) && !(emptyHandStyle(s.style) && main.isEmpty() && settings.emptyHandEnabled())) {
+            feedback(p, s, "Возьми меч/топор; Royalguard и Trickster доступны и с пустой рукой");
+            return false;
+        }
+        if (p.isInsideVehicle() || p.isFlying() || p.getGameMode() == GameMode.SPECTATOR) {
+            feedback(p, s, "Приём недоступен в транспорте или режиме полёта");
+            return false;
+        }
+        boolean reblock = s.style == Style.ROYALGUARD && !s.guardHeld && tick < s.guardExitUntil
+            && tick >= s.stunUntil && s.dashStart < 0 && s.comboStart < 0 && s.axeStart < 0;
+        if (s.busy(tick) && !reblock) return false;
+        switch (s.style) {
+            case ROYALGUARD -> {
+                if (p.isGliding()) p.setGliding(false);
+                s.guardHeld = true;
+                s.guardStart = tick;
+                s.guardExitUntil = 0;
+                s.emptyHandGuard = main.isEmpty();
+                s.anchor = p.getLocation();
+                stopHorizontalMotion(p);
+                synchronizeMovementLock(p, s, true);
+                actionBar(p, Component.text("Royalguard: подготовка", NamedTextColor.GOLD));
+                return true;
+            }
+            case TRICKSTER -> {
+                if (tick < s.dashReady) { feedback(p, s, "Trickster: восстановление"); return false; }
+                if (p.isGliding()) p.setGliding(false);
+                s.dashStart = tick;
+                s.dashReady = CombatRules.dashReadyAt(tick, settings.dashDuration(), settings.dashCooldown());
+                s.dashDirection = dashDirection(p);
+                applyDashImpulse(p, s);
+                p.getWorld().playSound(p.getLocation(), Sound.ENTITY_PLAYER_ATTACK_SWEEP, .7f, 1.7f);
+                return true;
+            }
+            case SWORDMASTER -> {
+                if (tick < s.swordReady) { feedback(p, s, "Swordmaster: восстановление"); return false; }
+                if (StyleItems.sword(main) && StyleItems.sword(p.getInventory().getItemInOffHand())) {
+                    LivingEntity firstTarget = target(p);
+                    if (firstTarget == null) { feedback(p, s, "Цель должна быть под прицелом в досягаемости меча"); return false; }
+                    s.comboStart = tick;
+                    s.comboIndex = 0;
+                    s.comboHits = 0;
+                    s.comboTarget = firstTarget.getUniqueId();
+                    s.mainSnapshot = main.clone();
+                    s.offSnapshot = p.getInventory().getItemInOffHand().clone();
+                    s.swordReady = tick + settings.dualDuration() + settings.dualCooldown();
+                    s.anchor = p.getLocation();
+                    p.getPersistentDataContainer().set(comboGravityKey, PersistentDataType.BYTE, (byte) (p.hasGravity() ? 1 : 0));
+                    p.setGravity(false);
+                    p.setVelocity(new Vector());
+                    synchronizeMovementLock(p, s, true);
+                    p.clearActiveItem();
+                    advanceCombo(p, s);
+                    return true;
+                }
+                if (StyleItems.sword(main)) {
+                    LivingEntity victim = target(p);
+                    if (victim == null) { feedback(p, s, "Цель должна быть под прицелом в досягаемости меча"); return false; }
+                    s.swordReady = tick + settings.launcherCooldown();
+                    p.swingMainHand();
+                    if (strike(p, victim, main, settings.launcherDamage())) {
+                        WeaponWear.apply(p, EquipmentSlot.HAND, settings.launcherWear());
+                        if (!victim.isDead()) {
+                            if (victim.isGliding()) victim.setGliding(false);
+                            Vector motion = victim.getVelocity();
+                            motion.setY(launchVelocity(victim, settings.launcherHeight()));
+                            victim.setVelocity(motion);
+                        }
+                        victim.getWorld().spawnParticle(Particle.SWEEP_ATTACK, victim.getLocation().add(0, 1, 0), 1);
+                    }
+                    return true;
+                }
+                if (StyleItems.axe(main)) {
+                    if (!p.isOnGround() || p.isGliding() || p.isInWater()) {
+                        feedback(p, s, "Удар топором начинается с земли"); return false;
+                    }
+                    s.axeStart = tick;
+                    s.leftGround = false;
+                    s.mainSnapshot = main.clone();
+                    Vector motion = p.getVelocity();
+                    motion.setY(launchVelocity(p, settings.axeHeight()));
+                    p.setVelocity(motion);
+                    p.swingMainHand();
+                    return true;
+                }
+                feedback(p, s, "Swordmaster: нужен меч или топор");
+                return false;
+            }
+            default -> { return false; }
+        }
+    }
+
+    private void endGuard(Player p, PlayerState s) {
+        if (!s.guardHeld) return;
+        s.guardHeld = false;
+        s.emptyHandGuard = false;
+        s.guardExitUntil = Math.max(tick, s.guardStart + settings.guardPrepare()) + settings.guardRecovery();
+        if (s.anchor == null) s.anchor = p.getLocation();
+        actionBar(p, Component.text("Royalguard: выход из блока", NamedTextColor.GRAY));
+    }
+
+    private Vector dashDirection(Player p) {
+        Vector forward = p.getLocation().getDirection().setY(0);
+        if (forward.lengthSquared() < 1.0E-8) {
+            double yaw = Math.toRadians(p.getYaw());
+            forward = new Vector(-Math.sin(yaw), 0, Math.cos(yaw));
+        }
+        forward.normalize();
+        Vector right = new Vector(-forward.getZ(), 0, forward.getX());
+        var input = p.getCurrentInput();
+        Vector direction = forward.clone().multiply((input.isForward() ? 1 : 0) - (input.isBackward() ? 1 : 0));
+        direction.add(right.multiply((input.isRight() ? 1 : 0) - (input.isLeft() ? 1 : 0)));
+        return direction.lengthSquared() < 1.0E-8 ? forward : direction.normalize();
+    }
+
+    private void applyDashImpulse(Player p, PlayerState s) {
+        Vector before = p.getVelocity();
+        Vector impulse = s.dashDirection.clone().multiply(settings.dashImpulse());
+        impulse.setX(impulse.getX() + before.getX() * settings.dashCarry());
+        impulse.setZ(impulse.getZ() + before.getZ() * settings.dashCarry());
+        impulse.setY(before.getY() + settings.dashLift());
+        // Exactly one knockback-like impulse. Vanilla gravity, drag and collisions control the
+        // entire trajectory, including momentum after i-frames/cooldown expire.
+        p.setVelocity(impulse);
+    }
+
+    private void advanceDash(Player p, PlayerState s) {
+        if (tick >= s.dashStart + settings.dashDuration()) {
+            s.dashStart = -1;
+            return;
+        }
+        p.getWorld().spawnParticle(Particle.CLOUD, p.getLocation().add(0, .8, 0), 3, .15, .3, .15, .01);
+    }
+
+    private void advanceCombo(Player p, PlayerState s) {
+        if (!sameEquipment(p, s, true)) { endCombo(p, s); return; }
+        int[] offsets = CombatRules.comboOffsets(settings.dualDuration());
+        while (s.comboIndex < offsets.length && tick >= s.comboStart + offsets[s.comboIndex]) {
+            boolean offhand = s.comboIndex == 1;
+            p.clearActiveItem();
+            // The vanilla swing state can ignore a second hand while a previous swing is still
+            // in its first half. Space attacks out and explicitly animate the selected hand.
+            int interval = Math.max(1, settings.dualDuration() / 2);
+            p.swingHand(offhand ? EquipmentSlot.OFF_HAND : EquipmentSlot.HAND,
+                SwingAnimation.swingAnimation().type(SwingAnimation.Animation.WHACK)
+                    .duration(Math.min(6, interval)).build());
+            LivingEntity victim = target(p);
+            ItemStack weapon = offhand ? p.getInventory().getItemInOffHand() : p.getInventory().getItemInMainHand();
+            if (victim != null && victim.getUniqueId().equals(s.comboTarget) && strike(p, victim, weapon, 1.0, true)) {
+                s.comboHits++;
+                WeaponWear.apply(p, offhand ? EquipmentSlot.OFF_HAND : EquipmentSlot.HAND, settings.dualWear());
+                victim.getWorld().spawnParticle(Particle.SWEEP_ATTACK, victim.getLocation().add(0, 1, 0), 1);
+                p.getWorld().playSound(p.getLocation(), Sound.ENTITY_PLAYER_ATTACK_SWEEP, .7f, 1.3f);
+            }
+            s.comboIndex++;
+            if (!sameEquipment(p, s, true)) { endCombo(p, s); return; }
+        }
+        if (s.comboIndex == 3) {
+            endCombo(p, s);
+            actionBar(p, Component.text("Два меча: " + s.comboHits + "/3 попаданий", NamedTextColor.AQUA));
+        }
+    }
+
+    private void endCombo(Player p, PlayerState s) {
+        s.comboStart = -1;
+        restoreComboGravity(p);
+        synchronizeMovementLock(p, s, s.frozen(tick));
+    }
+
+    private void restoreComboGravity(Player p) {
+        Byte original = p.getPersistentDataContainer().get(comboGravityKey, PersistentDataType.BYTE);
+        if (original != null) {
+            p.setGravity(original != 0);
+            p.getPersistentDataContainer().remove(comboGravityKey);
+        }
+    }
+
+    private void advanceAxe(Player p, PlayerState s) {
+        if (!p.isOnGround()) s.leftGround = true;
+        // isOnGround can remain stale until the client sends its first jump movement. Do not
+        // detonate while the launch impulse is still ascending. A blocked launch has a fallback.
+        if ((s.leftGround || tick >= s.axeStart + 10) && tick > s.axeStart + 2
+            && p.isOnGround() && p.getVelocity().getY() <= 0) {
+            s.axeStart = -1;
+            s.fallSafeUntil = tick + 2;
+            s.stunUntil = tick + settings.axeStun();
+            s.anchor = p.getLocation();
+            p.setVelocity(new Vector());
+            synchronizeMovementLock(p, s, true);
+            int candidates = 0, hits = 0;
+            if (sameEquipment(p, s, false)) {
+                Location center = p.getLocation();
+                var area = CombatRules.slamArea(center, settings.axeWidth(), settings.axeVerticalReach());
+                for (Entity entity : p.getWorld().getNearbyEntities(area)) {
+                    if (!(entity instanceof LivingEntity victim) || !canHit(p, victim) || !area.overlaps(victim.getBoundingBox())) continue;
+                    candidates++;
+                    // An area shockwave checks its volume, not an eye-to-eye ray. Supporting ledges
+                    // and walls inside the small volume do not make an otherwise eligible target miss.
+                    if (strike(p, victim, p.getInventory().getItemInMainHand(), 1.0, true)) hits++;
+                }
+                if (hits > 0) WeaponWear.apply(p, EquipmentSlot.HAND, settings.axeWear());
+                p.getWorld().spawnParticle(Particle.EXPLOSION, center.clone().add(0, .2, 0), 1);
+                p.getWorld().playSound(center, Sound.ENTITY_GENERIC_EXPLODE, .7f, 1.5f);
+            }
+            actionBar(p, Component.text("Топор: целей " + candidates + ", попаданий " + hits
+                + "; стан " + settings.axeStun() / 20.0 + " с", NamedTextColor.RED));
+        } else if (tick - s.axeStart > 200) {
+            // A cancelled velocity or a fall into the void must not grant permanent fall protection.
+            s.axeStart = -1;
+            s.stunUntil = tick + settings.axeStun();
+            s.anchor = p.getLocation();
+        }
+    }
+
+    private boolean sameEquipment(Player p, PlayerState s, boolean dual) {
+        return StyleItems.sameWeapon(p.getInventory().getItemInMainHand(), s.mainSnapshot)
+            && (!dual || StyleItems.sameWeapon(p.getInventory().getItemInOffHand(), s.offSnapshot));
+    }
+
+    private double launchVelocity(LivingEntity entity, double height) {
+        double gravity = entity.getGravity();
+        double drag = entity.getAirDrag();
+        // Gravity/drag for normal living entities. Special environments can change the actual apex.
+        if (gravity <= 0 || drag <= 0 || drag > 1) { gravity = .08; drag = .98; }
+        return CombatRules.launchVelocity(height, gravity, drag);
+    }
+
+    private LivingEntity target(Player p) {
+        AttributeInstance reachAttribute = p.getAttribute(Attribute.ENTITY_INTERACTION_RANGE);
+        double reach = reachAttribute == null ? 3 : reachAttribute.getValue();
+        AttackRange range = p.getInventory().getItemInMainHand().getData(DataComponentTypes.ATTACK_RANGE);
+        if (range != null) reach = range.maxReach();
+        RayTraceResult ray = p.getWorld().rayTrace(p.getEyeLocation(), p.getEyeLocation().getDirection(),
+            Math.max(.1, Math.min(reach, 16)), FluidCollisionMode.NEVER, true, .05,
+            e -> e instanceof LivingEntity living && canHit(p, living));
+        return ray != null && ray.getHitEntity() instanceof LivingEntity living ? living : null;
+    }
+
+    private boolean canHit(Player p, LivingEntity victim) {
+        if (victim == p || !victim.isValid() || victim.isDead() || !victim.getWorld().equals(p.getWorld())) return false;
+        if (victim instanceof Player other) {
+            if (!p.getWorld().getPVP() || other.getGameMode() == GameMode.CREATIVE || other.getGameMode() == GameMode.SPECTATOR) return false;
+            Team team = p.getScoreboard().getEntryTeam(p.getName());
+            if (team != null && team.hasEntry(other.getName()) && !team.allowFriendlyFire()) return false;
+        }
+        return true;
+    }
+
+    private double fullDamage(Player p, LivingEntity victim, ItemStack weapon) {
+        AttributeInstance attribute = p.getAttribute(Attribute.ATTACK_DAMAGE);
+        double damage = attribute == null ? 1 : attackAttribute(p, attribute, weapon);
+        int sharpness = weapon.getEnchantmentLevel(Enchantment.SHARPNESS);
+        damage += sharpness > 0 ? .5 * sharpness + .5 : 0;
+        if (tagged(victim, "sensitive_to_smite")) damage += 2.5 * weapon.getEnchantmentLevel(Enchantment.SMITE);
+        if (tagged(victim, "sensitive_to_bane_of_arthropods")) damage += 2.5 * weapon.getEnchantmentLevel(Enchantment.BANE_OF_ARTHROPODS);
+        return Math.max(0, damage);
+    }
+
+    private double attackAttribute(Player p, AttributeInstance attribute, ItemStack weapon) {
+        if (weapon == p.getInventory().getItemInMainHand() || weapon.equals(p.getInventory().getItemInMainHand())) return attribute.getValue();
+        // Re-evaluate the attack attribute with the second sword in the main-hand role.
+        // This retains Strength/Weakness and equipment bonuses, without swapping the player's inventory.
+        Map<NamespacedKey, AttributeModifier> modifiers = new HashMap<>();
+        for (AttributeModifier modifier : attribute.getModifiers()) modifiers.put(modifier.getKey(), modifier);
+        var current = p.getInventory().getItemInMainHand().getData(DataComponentTypes.ATTRIBUTE_MODIFIERS);
+        if (current != null) for (var entry : current.modifiers()) {
+            if (entry.attribute().equals(Attribute.ATTACK_DAMAGE) && entry.modifier().getSlotGroup().test(EquipmentSlot.HAND)) modifiers.remove(entry.modifier().getKey());
+        }
+        var replacement = weapon.getData(DataComponentTypes.ATTRIBUTE_MODIFIERS);
+        if (replacement != null) for (var entry : replacement.modifiers()) {
+            if (entry.attribute().equals(Attribute.ATTACK_DAMAGE) && entry.modifier().getSlotGroup().test(EquipmentSlot.HAND)) modifiers.put(entry.modifier().getKey(), entry.modifier());
+        }
+        double base = attribute.getBaseValue();
+        for (AttributeModifier modifier : modifiers.values()) if (modifier.getOperation() == AttributeModifier.Operation.ADD_NUMBER) base += modifier.getAmount();
+        double value = base;
+        for (AttributeModifier modifier : modifiers.values()) if (modifier.getOperation() == AttributeModifier.Operation.ADD_SCALAR) value += base * modifier.getAmount();
+        for (AttributeModifier modifier : modifiers.values()) if (modifier.getOperation() == AttributeModifier.Operation.MULTIPLY_SCALAR_1) value *= 1 + modifier.getAmount();
+        return Math.max(0, value);
+    }
+
+    private boolean tagged(LivingEntity victim, String tagName) {
+        Tag<EntityType> tag = Bukkit.getTag(Tag.REGISTRY_ENTITY_TYPES, NamespacedKey.minecraft(tagName), EntityType.class);
+        return tag != null && tag.isTagged(victim.getType());
+    }
+
+    private boolean strike(Player p, LivingEntity victim, ItemStack weapon, double multiplier) {
+        return strike(p, victim, weapon, multiplier, false);
+    }
+
+    private boolean strike(Player p, LivingEntity victim, ItemStack weapon, double multiplier, boolean bypassHurtCooldown) {
+        if (!canHit(p, victim)) return false;
+        PendingHit previous = pendingHit;
+        PendingHit hit = new PendingHit(p, victim);
+        pendingHit = hit;
+        int previousImmunity = victim.getNoDamageTicks();
+        double previousDamage = victim.getLastDamage();
+        try {
+            // Combo strikes and a single axe impact deal their full configured hit. Normal attacks
+            // and the sword launcher retain vanilla hurt cooldown; protection events remain active.
+            if (bypassHurtCooldown) victim.setNoDamageTicks(0);
+            victim.damage(fullDamage(p, victim, weapon) * multiplier, DamageSource.builder(DamageType.PLAYER_ATTACK)
+                .withCausingEntity(p).withDirectEntity(p).build());
+        } finally {
+            if (bypassHurtCooldown && !hit.landed) {
+                victim.setNoDamageTicks(previousImmunity);
+                victim.setLastDamage(previousDamage);
+            }
+            pendingHit = previous;
+        }
+        return hit.landed;
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR)
+    public void recordHit(EntityDamageByEntityEvent e) {
+        if (pendingHit != null && pendingHit.victim.equals(e.getEntity().getUniqueId())
+            && pendingHit.attacker.equals(e.getDamager().getUniqueId())) {
+            pendingHit.landed = !e.isCancelled() && e.getDamage() > 0;
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void damage(EntityDamageEvent e) {
+        if (!(e.getEntity() instanceof Player p)) return;
+        PlayerState s = state(p);
+        if (e.getCause() == EntityDamageEvent.DamageCause.FALL && (s.axeStart >= 0 || tick < s.fallSafeUntil)) {
+            e.setCancelled(true);
+            return;
+        }
+        if (s.dashStart >= 0 && CombatRules.dashInvulnerable(tick, s.dashStart, settings.dashDuration())) {
+            e.setCancelled(true);
+            s.suppressKnockbackUntil = tick;
+            return;
+        }
+        if (s.style != Style.ROYALGUARD || !s.guardHeld) return;
+        double multiplier = CombatRules.guardMultiplier((int) (tick - s.guardStart), true,
+            settings.guardPrepare(), settings.guardPerfectUntil(), settings.guardDamage());
+        if (multiplier == 0) {
+            e.setCancelled(true);
+            s.suppressKnockbackUntil = tick;
+            guardParticles(p, true);
+            p.getWorld().playSound(p.getLocation(), Sound.BLOCK_ANVIL_LAND, .35f, 1.8f);
+            actionBar(p, Component.text("ROYAL GUARD!", NamedTextColor.GOLD));
+        } else if (multiplier < 1) {
+            scaleDamage(e, multiplier);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    static void scaleDamage(EntityDamageEvent event, double multiplier) {
+        // Scaling raw damage alone changes armor effectiveness. On this pinned Paper version,
+        // scale the complete breakdown to make final damage exactly 50%, including armor/resistance.
+        var original = new EnumMap<EntityDamageEvent.DamageModifier, Double>(EntityDamageEvent.DamageModifier.class);
+        for (var modifier : EntityDamageEvent.DamageModifier.values()) {
+            if (event.isApplicable(modifier)) original.put(modifier, event.getDamage(modifier));
+        }
+        for (var entry : original.entrySet()) event.setDamage(entry.getKey(), entry.getValue() * multiplier);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void knockback(EntityKnockbackEvent e) {
+        if (e.getEntity() instanceof Player p) {
+            PlayerState s = state(p);
+            if (s.frozen(tick) || s.dashStart >= 0 || tick <= s.suppressKnockbackUntil) e.setCancelled(true);
+        }
+    }
+
+    private void guardParticles(Player p, boolean perfect) {
+        Location origin = p.getLocation().add(0, 1, 0);
+        for (int i = 0; i < 12; i++) {
+            double a = 2 * Math.PI * i / 12 + tick * .12;
+            p.getWorld().spawnParticle(perfect ? Particle.TOTEM_OF_UNDYING : Particle.ENCHANT,
+                origin.clone().add(Math.cos(a) * .8, Math.sin(a * 2) * .35, Math.sin(a) * .8), 1, 0, .02, 0, 0);
+        }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST)
+    public void interact(PlayerInteractEvent e) {
+        if (e.getHand() != EquipmentSlot.HAND || (e.getAction() != Action.RIGHT_CLICK_AIR && e.getAction() != Action.RIGHT_CLICK_BLOCK)) return;
+        Player p = e.getPlayer();
+        PlayerState s = state(p);
+        boolean empty = p.getInventory().getItemInMainHand().isEmpty();
+        if (s.style == Style.OFF || (!items.supported(p.getInventory().getItemInMainHand())
+            && !(empty && emptyHandStyle(s.style) && settings.emptyHandEnabled()))) return;
+        // Respect protection plugins that explicitly deny a clicked block interaction.
+        if (!empty && e.getAction() == Action.RIGHT_CLICK_BLOCK && e.useItemInHand() == Event.Result.DENY) return;
+        e.setUseInteractedBlock(Event.Result.DENY);
+        if (empty) {
+            emptyHandPress(p);
+            e.setUseItemInHand(Event.Result.DENY);
+            return;
+        }
+        boolean activated = s.guardHeld || activate(p);
+        // Only Royalguard needs native item use. Otherwise using a sword masks its swing animation.
+        e.setUseItemInHand(activated && s.style == Style.ROYALGUARD ? Event.Result.ALLOW : Event.Result.DENY);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void interactEntity(PlayerInteractEntityEvent e) {
+        if (emptyHandInput.isSensor(e.getRightClicked())) {
+            e.setCancelled(true);
+            if (e.getHand() == EquipmentSlot.HAND && emptyHandInput.owns(e.getPlayer(), e.getRightClicked())) emptyHandPress(e.getPlayer());
+            return;
+        }
+        if (e.getHand() != EquipmentSlot.HAND || state(e.getPlayer()).style == Style.OFF) return;
+        if (e.getPlayer().getInventory().getItemInMainHand().isEmpty()) {
+            if (emptyHandStyle(state(e.getPlayer()).style) && settings.emptyHandEnabled()) {
+                e.setCancelled(true);
+                emptyHandPress(e.getPlayer());
+            }
+            return;
+        }
+        if (!items.supported(e.getPlayer().getInventory().getItemInMainHand())) return;
+        // Suppress trading/mounting when the same RMB is used for a combat ability.
+        e.setCancelled(true);
+        activate(e.getPlayer());
+        // The subsequent native use-item packet starts holding. activate() is idempotent while busy.
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void interactAtEntity(PlayerInteractAtEntityEvent e) { interactEntity(e); }
+
+    private boolean emptyHandStyle(Style style) { return style == Style.ROYALGUARD || style == Style.TRICKSTER; }
+
+    private void emptyHandPress(Player p) {
+        PlayerState s = state(p);
+        if (!settings.emptyHandEnabled() || !emptyHandStyle(s.style) || !p.getInventory().getItemInMainHand().isEmpty()) return;
+        boolean newPress = tick >= s.emptyHandUntil;
+        s.emptyHandUntil = tick + settings.emptyHandReleaseGrace();
+        if (newPress) activate(p);
+    }
+
+    @EventHandler public void release(PlayerStopUsingItemEvent e) { endGuard(e.getPlayer(), state(e.getPlayer())); }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void move(PlayerMoveEvent e) {
+        if (e instanceof PlayerTeleportEvent) return;
+        PlayerState s = state(e.getPlayer());
+        if (s.hovering() && e.hasChangedPosition()) {
+            Location fixed = (s.anchor == null ? e.getFrom() : s.anchor).clone();
+            fixed.setYaw(e.getTo().getYaw());
+            fixed.setPitch(e.getTo().getPitch());
+            e.setFrom(fixed);
+            e.setCancelled(true);
+            return;
+        }
+        boolean horizontal = e.getFrom().getX() != e.getTo().getX() || e.getFrom().getZ() != e.getTo().getZ();
+        if (s.frozen(tick) && horizontal && e.getPlayer().isOnGround()
+            && e.getTo().getY() >= e.getFrom().getY()) {
+            Location fixed = e.getFrom().clone();
+            fixed.setYaw(e.getTo().getYaw());
+            fixed.setPitch(e.getTo().getPitch());
+            e.setFrom(fixed);
+            // setTo() causes CraftBukkit to fire a PLUGIN teleport, cancelling the very ability
+            // that froze the player. A cancelled move uses an internal correction, without that event.
+            e.setCancelled(true);
+        }
+        // Do not cancel falling/rising movement: a correction would zero Y velocity or suspend the
+        // player in midair. Jump prevention and zero horizontal velocity inhibit input;
+        // gravity, fall damage and all Trickster motion are left to the normal movement pipeline.
+    }
+
+    private void synchronizeMovementLock(Player p, PlayerState s, boolean locked) {
+        // Movement speed feeds the vanilla camera's FOV calculation. Do not lower it for stuns.
+        // Clean up our older speed modifier; position/velocity locks enforce the movement ban.
+        AttributeInstance speed = p.getAttribute(Attribute.MOVEMENT_SPEED);
+        if (speed != null && speed.getModifier(movementLockKey) != null) speed.removeModifier(movementLockKey);
+        AttributeInstance jump = p.getAttribute(Attribute.JUMP_STRENGTH);
+        if (jump != null) {
+            AttributeModifier existing = jump.getModifier(movementLockKey);
+            if (locked && existing == null) jump.addTransientModifier(new AttributeModifier(movementLockKey,
+                -1, AttributeModifier.Operation.MULTIPLY_SCALAR_1));
+            else if (!locked && existing != null) jump.removeModifier(existing);
+        }
+        s.movementLocked = locked;
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void jump(PlayerJumpEvent e) {
+        if (state(e.getPlayer()).frozen(tick)) e.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void attack(PrePlayerAttackEntityEvent e) {
+        if (emptyHandInput.isSensor(e.getAttacked())) {
+            e.setCancelled(true);
+            // Handle the one-tick race when aim changes before the private sensor is removed.
+            if (emptyHandInput.owns(e.getPlayer(), e.getAttacked()) && !state(e.getPlayer()).busy(tick)) {
+                LivingEntity behind = target(e.getPlayer());
+                if (behind != null) e.getPlayer().attack(behind);
+            }
+            return;
+        }
+        if (state(e.getPlayer()).busy(tick)) e.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void glide(EntityToggleGlideEvent e) {
+        if (e.getEntity() instanceof Player p && e.isGliding() && state(p).busy(tick)) e.setCancelled(true);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void teleport(PlayerTeleportEvent e) {
+        PlayerState s = state(e.getPlayer());
+        if (s.guardHeld) endGuard(e.getPlayer(), s);
+        endCombo(e.getPlayer(), s);
+        s.dashStart = s.axeStart = -1;
+        s.anchor = e.getTo().clone();
+        // Cooldowns and stun survive a teleport; it cannot finish an axe slam remotely.
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void held(PlayerItemHeldEvent e) {
+        if (state(e.getPlayer()).busy(tick)) e.setCancelled(true);
+        else { e.getPlayer().clearActiveItem(); items.restoreInventory(e.getPlayer()); }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void swap(PlayerSwapHandItemsEvent e) {
+        if (state(e.getPlayer()).busy(tick)) e.setCancelled(true);
+        else { items.restore(e.getMainHandItem()); items.restore(e.getOffHandItem()); }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void drop(PlayerDropItemEvent e) {
+        if (state(e.getPlayer()).busy(tick)) e.setCancelled(true);
+        else items.restore(e.getItemDrop().getItemStack());
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void inventoryClick(InventoryClickEvent e) {
+        if (!(e.getWhoClicked() instanceof Player p)) return;
+        if (state(p).busy(tick)) e.setCancelled(true);
+        else { items.restoreInventory(p); items.restore(e.getCurrentItem()); items.restore(e.getCursor()); }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void inventoryDrag(InventoryDragEvent e) {
+        if (!(e.getWhoClicked() instanceof Player p)) return;
+        if (state(p).busy(tick)) e.setCancelled(true);
+        else { items.restoreInventory(p); items.restore(e.getOldCursor()); }
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void inventoryMove(InventoryMoveItemEvent e) { items.restore(e.getItem()); }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void pickup(EntityPickupItemEvent e) { items.restore(e.getItem().getItemStack()); }
+
+    @EventHandler public void join(PlayerJoinEvent e) { items.restoreInventory(e.getPlayer()); restoreComboGravity(e.getPlayer()); state(e.getPlayer()); }
+    @EventHandler public void quit(PlayerQuitEvent e) {
+        endCombo(e.getPlayer(), state(e.getPlayer()));
+        emptyHandInput.remove(e.getPlayer());
+        synchronizeMovementLock(e.getPlayer(), state(e.getPlayer()), false);
+        items.restoreInventory(e.getPlayer());
+        states.remove(e.getPlayer().getUniqueId());
+    }
+    @EventHandler public void death(PlayerDeathEvent e) {
+        endCombo(e.getPlayer(), state(e.getPlayer()));
+        emptyHandInput.remove(e.getPlayer());
+        synchronizeMovementLock(e.getPlayer(), state(e.getPlayer()), false);
+        for (ItemStack item : e.getDrops()) items.restore(item);
+        items.restoreInventory(e.getPlayer());
+        states.remove(e.getPlayer().getUniqueId());
+    }
+
+    @Override public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        if (args.length >= 1 && args[0].equalsIgnoreCase("debug")) {
+            if (!sender.hasPermission("dmcstyles.admin")) { message(sender, "Нет права dmcstyles.admin"); return true; }
+            if (args.length != 2 || !(args[1].equalsIgnoreCase("on") || args[1].equalsIgnoreCase("off"))) {
+                message(sender, "Использование: /style debug <on|off>");
+                return true;
+            }
+            debug = args[1].equalsIgnoreCase("on");
+            getConfig().set("debug", debug);
+            saveConfig();
+            if (!debug) for (Player online : Bukkit.getOnlinePlayers()) online.sendActionBar(Component.empty());
+            message(sender, "DMCStyles debug: " + (debug ? "on" : "off"));
+            return true;
+        }
+        if (args.length == 1 && args[0].equalsIgnoreCase("reload")) {
+            if (!sender.hasPermission("dmcstyles.admin")) { message(sender, "Нет права dmcstyles.admin"); return true; }
+            if (states.values().stream().anyMatch(s -> s.busy(tick))) {
+                message(sender, "Дождись окончания активных приёмов перед перезагрузкой конфига."); return true;
+            }
+            try {
+                reloadConfig(); Settings next = Settings.load(getConfig()); settings = next;
+                boolean previousDebug = debug;
+                debug = getConfig().getBoolean("debug", false);
+                if (previousDebug && !debug) for (Player online : Bukkit.getOnlinePlayers()) online.sendActionBar(Component.empty());
+                message(sender, "DMCStyles: конфиг загружен.");
+            }
+            catch (IllegalArgumentException ex) { message(sender, "Конфиг отклонён: " + ex.getMessage()); getLogger().warning(ex.getMessage()); }
+            return true;
+        }
+        if (!(sender instanceof Player p)) { message(sender, "Использование игроком: /style <royalguard|trickster|swordmaster|off>"); return true; }
+        PlayerState s = state(p);
+        if (args.length == 0 || args.length == 1 && args[0].equalsIgnoreCase("status")) {
+            message(p, Component.text("Стиль: " + s.style.title + ". /style <royalguard|trickster|swordmaster|off>", NamedTextColor.AQUA));
+            message(p, "Активация: ПКМ. Вторая рука пустая; для серии Swordmaster — второй меч.");
+            return true;
+        }
+        if (args.length != 1) { message(p, "Использование: /style <royalguard|trickster|swordmaster|off>"); return true; }
+        Style selected = Style.parse(args[0]);
+        if (selected == null) { message(p, "Неизвестный стиль"); return true; }
+        if (s.busy(tick)) { message(p, "Сначала закончи активный приём или выход из блока."); return true; }
+        p.clearActiveItem();
+        items.restoreInventory(p);
+        s.style = selected;
+        p.getPersistentDataContainer().set(styleKey, PersistentDataType.STRING, selected.name());
+        s.emptyHandUntil = 0;
+        emptyHandInput.remove(p);
+        items.synchronize(p, selected == Style.ROYALGUARD);
+        message(p, Component.text("Стиль: " + selected.title, NamedTextColor.AQUA));
+        return true;
+    }
+
+    @Override public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
+        if (args.length == 2 && args[0].equalsIgnoreCase("debug") && sender.hasPermission("dmcstyles.admin")) {
+            return List.of("on", "off").stream().filter(v -> v.startsWith(args[1].toLowerCase(Locale.ROOT))).toList();
+        }
+        if (args.length != 1) return List.of();
+        List<String> options = new ArrayList<>(List.of("royalguard", "trickster", "swordmaster", "off", "status"));
+        if (sender.hasPermission("dmcstyles.admin")) { options.add("reload"); options.add("debug"); }
+        return options.stream().filter(s -> s.startsWith(args[0].toLowerCase(Locale.ROOT))).toList();
+    }
+}

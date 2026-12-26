@@ -1,0 +1,33 @@
+# Durations use server ticks: 20 ticks = 1 second at 20 TPS.
+config-version: 5
+debug: false
+empty-hand:
+  enabled: true
+  # Vanilla repeats entity interactions every ~4 ticks; there is no empty-hand RMB release packet.
+  release-grace-ticks: 5
+royalguard:
+  prepare-ticks: 1
+  perfect-until-ticks: 4
+  recovery-ticks: 1
+  damage-multiplier: 0.5
+trickster:
+  # One velocity impulse; distance is determined by vanilla physics.
+  impulse-strength: 0.9
+  vertical-boost: 0.22
+  momentum-retention: 0.5
+  duration-ticks: 4
+  cooldown-after-ticks: 10
+swordmaster:
+  launcher-height: 5.0
+  launcher-damage-multiplier: 0.75
+  launcher-cooldown-ticks: 20
+  axe-height: 3.0
+  axe-area-width: 3.0
+  # Half-height from the landing point: 3 blocks above and below.
+  axe-vertical-reach: 3.0
+  axe-stun-ticks: 30
+  dual-duration-ticks: 14
+  dual-cooldown-after-ticks: 30
+  launcher-durability-cost: 2
+  dual-hit-durability-cost: 2
+  axe-durability-cost: 3

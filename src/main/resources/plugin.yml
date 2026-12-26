@@ -1,0 +1,17 @@
+name: DMCStyles
+version: '0.5.0-test'
+main: io.github.dmcstyles.DmcStylesPlugin
+api-version: '26.3'
+description: Royalguard, Trickster and Swordmaster combat prototype
+author: DMCStyles
+commands:
+  style:
+    description: Select a combat style
+    usage: /style <royalguard|trickster|swordmaster|off|status|reload|debug>
+    aliases: [dmcstyle]
+    permission: dmcstyles.use
+permissions:
+  dmcstyles.use:
+    default: true
+  dmcstyles.admin:
+    default: op

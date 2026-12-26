@@ -1,0 +1,44 @@
+# Maven output and generated distribution bundles
+/target/
+/dist/
+*.class
+
+# Downloaded build tools and local test server
+/.tools/
+/.test-server/
+
+# IDE settings and output
+.idea/
+.vscode/
+*.iml
+*.ipr
+*.iws
+.classpath
+.project
+.settings/
+/bin/
+/out/
+
+# Local environment and credentials
+.env
+.env.*
+!.env.example
+!.env.sample
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Logs, JVM crash dumps, and temporary files
+*.log
+hs_err_pid*
+replay_pid*
+*.hprof
+*.tmp
+*.swp
+*~
+
+# Operating system files
+.DS_Store
+Thumbs.db
+Desktop.ini
