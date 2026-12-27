@@ -6,7 +6,9 @@ import org.mockbukkit.mockbukkit.entity.PlayerMock;
 /** MockBukkit derives walk speed from the effective attribute, unlike Paper's separate abilities. */
 class MovementPlayerMock extends PlayerMock {
     private float walkingSpeed = .2f;
+    private double lastDamage;
     org.bukkit.util.RayTraceResult aimedBlock;
+    org.bukkit.Input keyboard = new TestInput(false);
 
     MovementPlayerMock(ServerMock server, String name) {
         super(server, name);
@@ -16,6 +18,9 @@ class MovementPlayerMock extends PlayerMock {
     }
 
     @Override public float getWalkSpeed() { return walkingSpeed; }
+    @Override public org.bukkit.Input getCurrentInput() { return keyboard; }
+    @Override public double getLastDamage() { return lastDamage; }
+    @Override public void setLastDamage(double value) { lastDamage = value; }
 
     // MockBukkit does not implement client aim/ray tracing. Tests supply explicit block hits.
     @Override public org.bukkit.util.RayTraceResult rayTraceBlocks(double reach, org.bukkit.FluidCollisionMode fluid) {

@@ -1,5 +1,5 @@
 # Durations use server ticks: 20 ticks = 1 second at 20 TPS.
-config-version: 5
+config-version: 6
 debug: false
 empty-hand:
   enabled: true
@@ -10,6 +10,20 @@ royalguard:
   perfect-until-ticks: 4
   recovery-ticks: 1
   damage-multiplier: 0.5
+  release:
+    impulse-strength: 0.9
+    vertical-boost: 0.22
+    momentum-retention: 0.5
+    # Collision window; vanilla physics controls all remaining momentum.
+    duration-ticks: 10
+    parry-lock-ticks: 5
+    perfect-window-ms: 200
+    # Health points: 2 points = 1 heart. Charge has 4 steps of 25%.
+    normal-damage: 6.0
+    perfect-damage: 16.0
+    full-charge-bonus: 8.0
+    self-damage: 10.0
+    armor-durability-cost: 1
 trickster:
   # One velocity impulse; distance is determined by vanilla physics.
   impulse-strength: 0.9

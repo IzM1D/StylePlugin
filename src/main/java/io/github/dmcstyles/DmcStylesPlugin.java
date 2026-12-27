@@ -57,6 +57,8 @@ import org.bukkit.event.player.PlayerInteractAtEntityEvent;
 import org.bukkit.event.player.PlayerInteractEvent;
 import org.bukkit.event.player.PlayerItemHeldEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
+import org.bukkit.event.player.PlayerInputEvent;
+import org.bukkit.event.player.PlayerMoveEvent;
 import org.bukkit.event.player.PlayerGameModeChangeEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerSwapHandItemsEvent;
@@ -68,6 +70,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.scoreboard.Team;
 import org.bukkit.util.RayTraceResult;
 import org.bukkit.util.Vector;
+import org.bukkit.util.BoundingBox;
 import com.destroystokyo.paper.event.player.PlayerJumpEvent;
 
 public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor {
@@ -82,6 +85,9 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
     private EmptyHandInput emptyHandInput;
     private boolean debug;
     private NamespacedKey comboGravityKey;
+    private NamespacedKey releaseChargeKey;
+    private ReleaseDamage releaseDamage;
+    java.util.function.LongSupplier releaseClock = System::nanoTime;
 
     private static final class PendingHit {
         final UUID attacker;
@@ -103,12 +109,15 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         movementLock = new MovementLock(this);
         comboHover = new ComboHover(this);
         comboGravityKey = new NamespacedKey(this, "combo_original_gravity");
+        releaseChargeKey = new NamespacedKey(this, "release_charge");
+        releaseDamage = new ReleaseDamage();
         items = new StyleItems(this);
         emptyHandInput = new EmptyHandInput(this);
         Objects.requireNonNull(getCommand("style")).setExecutor(this);
         Objects.requireNonNull(getCommand("style")).setTabCompleter(this);
         Bukkit.getPluginManager().registerEvents(this, this);
         Bukkit.getPluginManager().registerEvents(comboHover, this);
+        Bukkit.getPluginManager().registerEvents(releaseDamage, this);
         for (Player p : Bukkit.getOnlinePlayers()) {
             items.restoreInventory(p);
             restoreComboGravity(p);
@@ -137,6 +146,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
             PlayerState s = new PlayerState();
             Style saved = Style.parse(p.getPersistentDataContainer().getOrDefault(styleKey, PersistentDataType.STRING, "off"));
             s.style = saved == null ? Style.OFF : saved;
+            s.releaseCharge = Math.clamp(p.getPersistentDataContainer().getOrDefault(releaseChargeKey, PersistentDataType.INTEGER, 0), 0, 4);
             return s;
         });
     }
@@ -157,6 +167,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
             if (s.dashStart >= 0) advanceDash(p, s);
             if (s.comboStart >= 0) advanceCombo(p, s);
             if (s.axeStart >= 0) advanceAxe(p, s);
+            if (s.release != null) advanceRelease(p, s, p.getLocation());
             emptyHandInput.update(p, settings.emptyHandEnabled() && emptyHandStyle(s.style)
                 && p.getInventory().getItemInMainHand().isEmpty() && offhandAllowed(p, s.style)
                 && p.hasPermission("dmcstyles.use") && !p.isInsideVehicle() && !p.isFlying()
@@ -184,6 +195,14 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         if (!debug) return;
         CooldownDisplay cooldown = s.cooldowns.get(s.style);
         Component bar = cooldown == null ? null : cooldown.render(tick);
+        if (s.style == Style.ROYALGUARD && (s.releaseCharge > 0 || s.guardHeld || s.release != null
+            || (s.debugMessage != null && tick < s.debugMessageUntil))) {
+            Component charge = Component.text("Заряд [", NamedTextColor.GRAY)
+                .append(Component.text("▰".repeat(s.releaseCharge), NamedTextColor.GOLD))
+                .append(Component.text("▱".repeat(4 - s.releaseCharge), NamedTextColor.DARK_GRAY))
+                .append(Component.text("] " + s.releaseCharge * 25 + "%", NamedTextColor.GOLD));
+            bar = bar == null ? charge : bar.append(Component.text("  ")).append(charge);
+        }
         if (s.debugMessage != null && tick < s.debugMessageUntil) {
             bar = bar == null ? s.debugMessage : bar.append(Component.text("  ·  ", NamedTextColor.DARK_GRAY))
                 .append(s.debugMessage);
@@ -243,7 +262,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
             return false;
         }
         boolean reblock = s.style == Style.ROYALGUARD && !s.guardHeld && tick < s.guardExitUntil
-            && tick >= s.stunUntil && s.dashStart < 0 && s.comboStart < 0 && s.axeStart < 0;
+            && tick >= s.stunUntil && s.dashStart < 0 && s.comboStart < 0 && s.axeStart < 0 && s.release == null;
         if (s.busy(tick) && !reblock) return false;
         switch (s.style) {
             case ROYALGUARD -> {
@@ -252,6 +271,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
                 s.guardStart = tick;
                 s.guardExitUntil = 0;
                 s.emptyHandGuard = main.isEmpty();
+                s.forwardHeld = p.getCurrentInput().isForward();
                 stopHorizontalMotion(p);
                 movementLock.update(p, true);
                 s.cooldown(Style.ROYALGUARD).waiting("Royalguard", "блок");
@@ -356,6 +376,118 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         direction.add(right.multiply((input.isRight() ? 1 : 0) - (input.isLeft() ? 1 : 0)));
         return direction.lengthSquared() < 1.0E-8 ? forward : direction.normalize();
     }
+
+    @EventHandler
+    public void input(PlayerInputEvent event) {
+        Player p = event.getPlayer();
+        PlayerState s = state(p);
+        boolean pressedForward = event.getInput().isForward() && !s.forwardHeld;
+        s.forwardHeld = event.getInput().isForward();
+        if (pressedForward && s.style == Style.ROYALGUARD && s.guardHeld) startRelease(p, s);
+    }
+
+    private void startRelease(Player p, PlayerState s) {
+        if (tick < s.releaseBlockedUntil) {
+            feedback(p, s, "Release: после парирования подожди " + (s.releaseBlockedUntil - tick) + " т.");
+            return;
+        }
+        if (s.release != null || tick < s.stunUntil || !offhandAllowed(p, s.style) || !p.hasPermission("dmcstyles.use")
+            || p.isInsideVehicle() || p.isFlying() || p.isDead() || p.getGameMode() == GameMode.SPECTATOR
+            || BlockInteractionPriority.aimedAt(p)) return;
+        ReleaseSettings config = settings.release();
+        long now = releaseClock.getAsLong();
+        boolean perfect = s.lastHostileHitNanos != Long.MIN_VALUE && now >= s.lastHostileHitNanos
+            && now - s.lastHostileHitNanos < config.perfectWindowMillis() * 1_000_000L;
+        int charge = s.releaseCharge;
+        s.lastHostileHitNanos = Long.MIN_VALUE; // A single real hit cannot prime several Releases.
+        s.releaseCharge = 0;
+        p.getPersistentDataContainer().set(releaseChargeKey, PersistentDataType.INTEGER, 0);
+        s.guardHeld = false;
+        s.emptyHandGuard = false;
+        s.guardExitUntil = 0;
+        // Set the run before clearActiveItem: native release events must not restart guard recovery.
+        s.release = new ReleaseRun(tick + config.duration(), perfect, charge, config.damage(perfect, charge),
+            p.getLocation(), p.getBoundingBox().clone());
+        s.cooldown(Style.ROYALGUARD).start("Release", tick, tick + config.duration());
+        movementLock.update(p, false);
+        p.clearActiveItem();
+        ReleaseArmorWear.apply(p, config.armorCost());
+        double yaw = Math.toRadians(p.getYaw());
+        Vector direction = new Vector(-Math.sin(yaw), 0, Math.cos(yaw));
+        Vector old = p.getVelocity();
+        Vector impulse = direction.multiply(config.impulse()).add(new Vector(old.getX() * config.carry(),
+            old.getY() + config.lift(), old.getZ() * config.carry()));
+        p.setVelocity(impulse);
+        p.getWorld().playSound(p.getLocation(), Sound.ENTITY_PLAYER_ATTACK_SWEEP, .8f, perfect ? 1.8f : 1.1f);
+        actionBar(p, Component.text((perfect ? "Идеальный Release" : "Release") + ": заряд " + charge * 25
+            + "% → 0%, урон до брони " + hearts(config.damage(perfect, charge)) + " ♥", NamedTextColor.GOLD));
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void releaseMove(PlayerMoveEvent event) {
+        if (event instanceof PlayerTeleportEvent || !event.hasChangedPosition()) return;
+        PlayerState s = state(event.getPlayer());
+        if (s.release != null) advanceRelease(event.getPlayer(), s, event.getTo());
+    }
+
+    private void advanceRelease(Player p, PlayerState s, Location destination) {
+        ReleaseRun run = s.release;
+        if (run == null || run.resolvingImpact) return;
+        if (p.isDead() || !p.hasPermission("dmcstyles.use") || p.isInsideVehicle() || p.isFlying()
+            || !run.previous.getWorld().equals(destination.getWorld()) || tick > run.endsAt) { s.release = null; return; }
+        Vector motion = destination.toVector().subtract(run.previous.toVector());
+        if (motion.lengthSquared() > 16 * 16) { s.release = null; return; }
+        BoundingBox swept = run.body.clone().union(run.body.clone().shift(motion)).expand(.001);
+        double nearest = Double.POSITIVE_INFINITY;
+        LivingEntity enemy = null;
+        for (Entity entity : p.getWorld().getNearbyEntities(swept)) {
+            if (!(entity instanceof LivingEntity candidate) || candidate instanceof org.bukkit.entity.ArmorStand
+                || !canHit(p, candidate) || candidate.isInvulnerable()) continue;
+            double distance = ReleaseCollision.distance(run.body, motion, candidate.getBoundingBox());
+            if (distance < nearest) { nearest = distance; enemy = candidate; }
+        }
+        // Stop the obstacle query just before a candidate contact: hard-bodied enemies such as
+        // shulkers must count as the target, rather than as the wall that shields that same target.
+        double length = motion.length();
+        Vector checkedMotion = enemy != null && length > 1.0E-9
+            ? motion.clone().multiply(Math.max(0, nearest - .002) / length) : motion;
+        double obstacle = ReleaseCollision.wallDistance(p.getWorld(), run.body, checkedMotion);
+        if (Double.isFinite(obstacle)) enemy = null;
+        run.previous = destination.clone();
+        run.body.shift(motion);
+        if (enemy != null) {
+            // Keep perfect-Release protection through the native hit (including Thorns), but
+            // mark the impact so nested move/damage callbacks cannot hit another target.
+            run.resolvingImpact = true;
+            try {
+                var inflicted = releaseDamage.apply(enemy, DamageSource.builder(DamageType.PLAYER_ATTACK)
+                    .withCausingEntity(p).withDirectEntity(p).build(), run.damage, false);
+                double selfDamage = 0;
+                if (!run.perfect && inflicted.accepted() && !p.isDead()) {
+                    s.suppressKnockbackUntil = tick;
+                    selfDamage = releaseDamage.apply(p, DamageSource.builder(DamageType.MOB_ATTACK).build(),
+                        settings.release().selfDamage(), true).finalDamage();
+                }
+                releaseResult(p, run, inflicted.finalDamage(), selfDamage,
+                    inflicted.accepted() ? "попадание" : "урон отменён");
+            } finally {
+                if (s.release == run) s.release = null;
+            }
+        } else if (Double.isFinite(obstacle) || tick >= run.endsAt) {
+            s.release = null;
+            releaseResult(p, run, 0, 0, Double.isFinite(obstacle) ? "препятствие" : "промах");
+        }
+    }
+
+    private void releaseResult(Player p, ReleaseRun run, double enemyDamage, double selfDamage, String result) {
+        state(p).cooldown(Style.ROYALGUARD).start("Release", tick, tick);
+        actionBar(p, Component.text((run.perfect ? "Идеальный Release" : "Release") + ": " + result
+            + ", врагу " + hearts(enemyDamage) + " ♥, себе " + hearts(selfDamage)
+            + " ♥, потрачен заряд " + run.charge * 25 + "%", NamedTextColor.GOLD));
+        if (debug) state(p).debugMessageUntil = tick + 40;
+    }
+
+    private static String hearts(double healthPoints) { return String.format(Locale.ROOT, "%.1f", healthPoints / 2); }
 
     private void applyDashImpulse(Player p, PlayerState s) {
         Vector before = p.getVelocity();
@@ -567,12 +699,14 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void damage(EntityDamageEvent e) {
         if (!(e.getEntity() instanceof Player p)) return;
+        if (releaseDamage.isSelfCost(e)) return;
         PlayerState s = state(p);
         if (e.getCause() == EntityDamageEvent.DamageCause.FALL && (s.axeStart >= 0 || tick < s.fallSafeUntil)) {
             e.setCancelled(true);
             return;
         }
-        if (s.dashStart >= 0 && CombatRules.dashInvulnerable(tick, s.dashStart, settings.dashDuration())) {
+        if ((s.dashStart >= 0 && CombatRules.dashInvulnerable(tick, s.dashStart, settings.dashDuration()))
+            || s.perfectReleaseInvulnerable(tick)) {
             e.setCancelled(true);
             s.suppressKnockbackUntil = tick;
             return;
@@ -583,12 +717,24 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         if (multiplier == 0) {
             e.setCancelled(true);
             s.suppressKnockbackUntil = tick;
+            if (e.getDamage() > 0) {
+                s.releaseCharge = Math.min(4, s.releaseCharge + 1);
+                p.getPersistentDataContainer().set(releaseChargeKey, PersistentDataType.INTEGER, s.releaseCharge);
+                s.releaseBlockedUntil = tick + settings.release().parryLock();
+            }
             guardParticles(p, true);
             p.getWorld().playSound(p.getLocation(), Sound.BLOCK_ANVIL_LAND, .35f, 1.8f);
             actionBar(p, Component.text("ROYAL GUARD!", NamedTextColor.GOLD));
         } else if (multiplier < 1) {
             scaleDamage(e, multiplier);
         }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void releaseWindow(EntityDamageEvent event) {
+        if (!(event.getEntity() instanceof Player p) || releaseDamage.isSelfCost(event) || event.getFinalDamage() <= 0) return;
+        Entity attacker = event.getDamageSource().getCausingEntity();
+        if (attacker instanceof LivingEntity && attacker != p) state(p).lastHostileHitNanos = releaseClock.getAsLong();
     }
 
     @SuppressWarnings("deprecation")
@@ -606,7 +752,8 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
     public void knockback(EntityKnockbackEvent e) {
         if (e.getEntity() instanceof Player p) {
             PlayerState s = state(p);
-            if (s.frozen(tick) || s.dashStart >= 0 || tick <= s.suppressKnockbackUntil) e.setCancelled(true);
+            if (s.frozen(tick) || s.dashStart >= 0 || s.perfectReleaseInvulnerable(tick)
+                || tick <= s.suppressKnockbackUntil) e.setCancelled(true);
         }
     }
 
@@ -715,6 +862,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void teleport(PlayerTeleportEvent e) {
         PlayerState s = state(e.getPlayer());
+        s.release = null;
         if (s.guardHeld) endGuard(e.getPlayer(), s);
         endCombo(e.getPlayer(), s);
         if (s.axeStart >= 0) s.cooldown(Style.SWORDMASTER).start("Топор", tick, Math.max(tick, s.swordReady));
@@ -775,6 +923,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         states.remove(e.getPlayer().getUniqueId());
     }
     @EventHandler public void death(PlayerDeathEvent e) {
+        e.getPlayer().getPersistentDataContainer().remove(releaseChargeKey);
         endCombo(e.getPlayer(), state(e.getPlayer()));
         emptyHandInput.remove(e.getPlayer());
         movementLock.update(e.getPlayer(), false);
@@ -786,6 +935,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void gameMode(PlayerGameModeChangeEvent e) {
         PlayerState s = state(e.getPlayer());
+        s.release = null;
         if (s.hovering()) endCombo(e.getPlayer(), s);
     }
 

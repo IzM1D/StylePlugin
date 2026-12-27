@@ -88,15 +88,7 @@ class CombatRegressionTest {
             swingDurations.add(animation.duration());
         }
         @Override public Input getCurrentInput() {
-            return new Input() {
-                public boolean isForward() { return false; }
-                public boolean isBackward() { return false; }
-                public boolean isLeft() { return false; }
-                public boolean isRight() { return false; }
-                public boolean isJump() { return false; }
-                public boolean isSneak() { return false; }
-                public boolean isSprint() { return false; }
-            };
+            return keyboard;
         }
     }
 

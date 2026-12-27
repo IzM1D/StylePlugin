@@ -6,10 +6,11 @@ record Settings(int guardPrepare, int guardPerfectUntil, int guardRecovery, doub
                 double dashImpulse, double dashLift, double dashCarry, int dashDuration, int dashCooldown,
                 double launcherHeight, double launcherDamage, int launcherCooldown,
                 double axeHeight, double axeWidth, double axeVerticalReach, int axeStun, int dualDuration, int dualCooldown,
-                boolean emptyHandEnabled, int emptyHandReleaseGrace, int launcherWear, int dualWear, int axeWear) {
+                boolean emptyHandEnabled, int emptyHandReleaseGrace, int launcherWear, int dualWear, int axeWear,
+                ReleaseSettings release) {
     static boolean migrate(FileConfiguration c) {
         int version = c.getInt("config-version", 1);
-        if (version >= 5) return false;
+        if (version >= 6) return false;
         if (version < 3) {
             if (version < 2) {
                 int previousPerfect = c.getInt("royalguard.perfect-until-ticks", 8);
@@ -37,7 +38,16 @@ record Settings(int guardPrepare, int guardPerfectUntil, int guardRecovery, doub
         if (!c.contains("swordmaster.dual-hit-durability-cost", true)) c.set("swordmaster.dual-hit-durability-cost", 2);
         if (!c.contains("swordmaster.axe-durability-cost", true)) c.set("swordmaster.axe-durability-cost", 3);
         c.set("trickster.distance", null);
-        c.set("config-version", 5);
+        String release = "royalguard.release.";
+        java.util.Map<String, Number> releaseDefaults = java.util.Map.ofEntries(
+            java.util.Map.entry("impulse-strength", .9), java.util.Map.entry("vertical-boost", .22),
+            java.util.Map.entry("momentum-retention", .5), java.util.Map.entry("duration-ticks", 10),
+            java.util.Map.entry("parry-lock-ticks", 5), java.util.Map.entry("perfect-window-ms", 200),
+            java.util.Map.entry("normal-damage", 6), java.util.Map.entry("perfect-damage", 16),
+            java.util.Map.entry("full-charge-bonus", 8), java.util.Map.entry("self-damage", 10),
+            java.util.Map.entry("armor-durability-cost", 1));
+        releaseDefaults.forEach((key, value) -> { if (!c.contains(release + key, true)) c.set(release + key, value); });
+        c.set("config-version", 6);
         return true;
     }
 
@@ -56,7 +66,7 @@ record Settings(int guardPrepare, int guardPerfectUntil, int guardRecovery, doub
             c.getInt("swordmaster.dual-duration-ticks"), c.getInt("swordmaster.dual-cooldown-after-ticks"),
             c.getBoolean("empty-hand.enabled", true), c.getInt("empty-hand.release-grace-ticks", 5),
             c.getInt("swordmaster.launcher-durability-cost", 2), c.getInt("swordmaster.dual-hit-durability-cost", 2),
-            c.getInt("swordmaster.axe-durability-cost", 3));
+            c.getInt("swordmaster.axe-durability-cost", 3), ReleaseSettings.load(c));
         if (s.guardPrepare < 1 || s.guardPerfectUntil < s.guardPrepare || s.guardRecovery < 1
             || !unit(s.guardDamage) || !positive(s.dashImpulse, 4) || !unit(s.dashLift) || !unit(s.dashCarry)
             || s.dashDuration < 1 || s.dashDuration > 200

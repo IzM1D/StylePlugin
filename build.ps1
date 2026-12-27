@@ -26,10 +26,10 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Build failed with exit code $LASTEXITCODE" }
     $distDir = Join-Path $workspaceDir 'dist'
     New-Item -ItemType Directory -Force -Path $distDir | Out-Null
-    Copy-Item -LiteralPath (Join-Path $workspaceDir 'target\DMCStyles-0.8.1-test.jar') -Destination $distDir -Force
+    Copy-Item -LiteralPath (Join-Path $workspaceDir 'target\DMCStyles-0.9.1-test.jar') -Destination $distDir -Force
     Copy-Item -LiteralPath (Join-Path $workspaceDir 'README.md'), (Join-Path $workspaceDir 'TESTING.md'), (Join-Path $workspaceDir 'RESEARCH.md'), (Join-Path $workspaceDir 'STUN_RESEARCH.md'), (Join-Path $workspaceDir 'CHANGELOG.md') -Destination $distDir -Force
     Copy-Item -LiteralPath (Join-Path $workspaceDir 'src\main\resources\config.yml') -Destination (Join-Path $distDir 'config-example.yml') -Force
-    Write-Output "Ready: $distDir\DMCStyles-0.8.1-test.jar"
+    Write-Output "Ready: $distDir\DMCStyles-0.9.1-test.jar"
 } finally {
     Pop-Location
 }

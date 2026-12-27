@@ -1,5 +1,5 @@
 name: DMCStyles
-version: '0.8.1-test'
+version: '0.9.1-test'
 main: io.github.dmcstyles.DmcStylesPlugin
 api-version: '26.3'
 description: Royalguard, Trickster and Swordmaster combat prototype

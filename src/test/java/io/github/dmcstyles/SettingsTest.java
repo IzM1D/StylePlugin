@@ -79,7 +79,7 @@ class SettingsTest {
         assertTrue(Settings.migrate(c));
         assertEquals(14, Settings.load(c).dualDuration());
         assertFalse(c.getBoolean("debug"));
-        assertEquals(5, c.getInt("config-version"));
+        assertEquals(6, c.getInt("config-version"));
         assertFalse(Settings.migrate(c));
     }
 
@@ -116,5 +116,32 @@ class SettingsTest {
         c.set("swordmaster.dual-hit-durability-cost", 2);
         c.set("trickster.momentum-retention", 1.1);
         assertThrows(IllegalArgumentException.class, () -> Settings.load(c));
+    }
+
+    @Test void releaseDefaultsConvertHeartsToDamagePointsAndScaleEveryQuarterCharge() {
+        var release = Settings.load(defaults()).release();
+        assertEquals(5, release.parryLock());
+        assertEquals(200, release.perfectWindowMillis());
+        assertEquals(10, release.selfDamage());
+        assertEquals(1, release.armorCost());
+        for (int charge = 0; charge <= 4; charge++) {
+            assertEquals(6 + charge * 2, release.damage(false, charge));
+            assertEquals(16 + charge * 2, release.damage(true, charge));
+        }
+    }
+
+    @Test void releaseMigrationPreservesCustomSettingsAndRejectsInvalidValues() {
+        var config = defaults();
+        config.set("config-version", 5);
+        config.set("royalguard.release", null);
+        config.set("royalguard.release.normal-damage", 9.0);
+        assertTrue(Settings.migrate(config));
+        var result = Settings.load(config);
+        assertEquals(9, result.release().normalDamage());
+        assertEquals(200, result.release().perfectWindowMillis());
+        assertEquals(14, result.dualDuration());
+        assertFalse(Settings.migrate(config));
+        config.set("royalguard.release.duration-ticks", 0);
+        assertThrows(IllegalArgumentException.class, () -> Settings.load(config));
     }
 }
