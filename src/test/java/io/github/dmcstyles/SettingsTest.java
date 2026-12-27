@@ -79,7 +79,7 @@ class SettingsTest {
         assertTrue(Settings.migrate(c));
         assertEquals(14, Settings.load(c).dualDuration());
         assertFalse(c.getBoolean("debug"));
-        assertEquals(6, c.getInt("config-version"));
+        assertEquals(7, c.getInt("config-version"));
         assertFalse(Settings.migrate(c));
     }
 
@@ -142,6 +142,30 @@ class SettingsTest {
         assertEquals(14, result.dualDuration());
         assertFalse(Settings.migrate(config));
         config.set("royalguard.release.duration-ticks", 0);
+        assertThrows(IllegalArgumentException.class, () -> Settings.load(config));
+    }
+
+    @Test void teleportDefaultsAreEightBlocksAndFiveRealSeconds() {
+        var teleport = Settings.load(defaults()).teleport();
+        assertEquals(8, teleport.range());
+        assertEquals(5000, teleport.cooldownMillis());
+        var config = defaults();
+        config.set("config-version", 6);
+        config.set("trickster.teleport", null);
+        config.set("trickster.teleport.range", 6.5);
+        assertTrue(Settings.migrate(config));
+        assertEquals(6.5, Settings.load(config).teleport().range());
+        assertEquals(5000, Settings.load(config).teleport().cooldownMillis());
+        assertEquals(7, config.getInt("config-version"));
+        assertFalse(Settings.migrate(config));
+    }
+
+    @Test void teleportSettingsRejectInvalidRangeAndCooldown() {
+        var config = defaults();
+        config.set("trickster.teleport.range", Double.NaN);
+        assertThrows(IllegalArgumentException.class, () -> Settings.load(config));
+        config.set("trickster.teleport.range", 8);
+        config.set("trickster.teleport.cooldown-seconds", 0);
         assertThrows(IllegalArgumentException.class, () -> Settings.load(config));
     }
 }

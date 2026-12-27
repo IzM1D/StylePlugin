@@ -11,6 +11,11 @@ final class PlayerState {
     long stunUntil;
     long dashStart = -1;
     long dashReady;
+    long teleportReadyAtMillis;
+    boolean teleportInProgress;
+    org.bukkit.Location teleportDestination;
+    org.bukkit.block.Block teleportSupport;
+    final CooldownDisplay teleportCooldown = new CooldownDisplay();
     Vector dashDirection;
     long swordReady;
     long comboStart = -1;

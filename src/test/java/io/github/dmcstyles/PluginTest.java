@@ -34,6 +34,11 @@ class PluginTest {
         plugin = MockBukkit.load(DmcStylesPlugin.class);
         player = new MovementPlayerMock(server, "Fighter");
         server.addPlayer(player);
+        // Native ray tracing is not implemented by WorldMock. These hold/timing tests
+        // explicitly aim at empty space; entity-priority tests supply actual ray hits.
+        var world = new CombatRegressionTest.AimWorld();
+        server.addWorld(world);
+        player.teleport(new Location(world, 0, 65, 0));
         player.setOnGround(true);
         player.getInventory().setItemInMainHand(ItemStack.of(Material.WOODEN_SWORD));
     }

@@ -51,11 +51,16 @@ class CombatRegressionTest {
     static class TestPlayer extends MovementPlayerMock {
         int velocityUpdates;
         int flightUpdates;
+        org.bukkit.attribute.AttributeInstance entityReach;
         final java.util.List<EquipmentSlot> swings = new java.util.ArrayList<>();
         final java.util.List<Integer> swingDurations = new java.util.ArrayList<>();
         final java.util.List<EquipmentSlot> wornHands = new java.util.ArrayList<>();
         final java.util.List<Integer> wearAmounts = new java.util.ArrayList<>();
         TestPlayer(ServerMock server) { super(server, "Fighter"); }
+        @Override public org.bukkit.attribute.AttributeInstance getAttribute(Attribute attribute) {
+            // MockBukkit does not yet register the entity-interaction-range default.
+            return attribute == Attribute.ENTITY_INTERACTION_RANGE && entityReach != null ? entityReach : super.getAttribute(attribute);
+        }
         @Override public void setFlySpeed(float value) { super.setFlySpeed(value); flightUpdates++; }
         @Override public void setAllowFlight(boolean value) { super.setAllowFlight(value); flightUpdates++; }
         @Override public void setFlying(boolean value) { super.setFlying(value); flightUpdates++; }
@@ -1012,6 +1017,130 @@ class CombatRegressionTest {
 
     @org.junit.jupiter.params.ParameterizedTest
     @org.junit.jupiter.params.provider.MethodSource("blockPriorityCases")
+    void functionalEntitiesKeepBothNativeInteractionEventsAcrossStylesAndHands(String style, Material item) {
+        player.getInventory().setItemInMainHand(item == Material.AIR ? ItemStack.empty() : ItemStack.of(item));
+        choose(style);
+        int velocityUpdates = player.velocityUpdates;
+        for (var type : java.util.List.of(org.bukkit.entity.EntityType.HORSE, org.bukkit.entity.EntityType.DONKEY,
+            org.bukkit.entity.EntityType.CAMEL, org.bukkit.entity.EntityType.LLAMA, org.bukkit.entity.EntityType.STRIDER,
+            org.bukkit.entity.EntityType.HAPPY_GHAST, org.bukkit.entity.EntityType.VILLAGER,
+            org.bukkit.entity.EntityType.WANDERING_TRADER, org.bukkit.entity.EntityType.COW,
+            org.bukkit.entity.EntityType.SHEEP, org.bukkit.entity.EntityType.WOLF, org.bukkit.entity.EntityType.CAT,
+            org.bukkit.entity.EntityType.ALLAY, org.bukkit.entity.EntityType.DOLPHIN, org.bukkit.entity.EntityType.IRON_GOLEM,
+            org.bukkit.entity.EntityType.SNOW_GOLEM, org.bukkit.entity.EntityType.ARMOR_STAND,
+            org.bukkit.entity.EntityType.OAK_BOAT, org.bukkit.entity.EntityType.MINECART,
+            org.bukkit.entity.EntityType.INTERACTION)) {
+            var entity = world.spawnEntity(new Location(world, 0, 65, 2), type);
+            for (boolean sneaking : new boolean[]{false, true}) {
+                player.setSneaking(sneaking);
+                for (var hand : java.util.List.of(EquipmentSlot.HAND, EquipmentSlot.OFF_HAND)) {
+                    var at = new org.bukkit.event.player.PlayerInteractAtEntityEvent(player, entity, new Vector(), hand);
+                    var interact = new PlayerInteractEntityEvent(player, entity, hand);
+                    server.getPluginManager().callEvent(at);
+                    server.getPluginManager().callEvent(interact);
+                    assertFalse(at.isCancelled(), type + " must preserve precise native interaction");
+                    assertFalse(interact.isCancelled(), type + " must preserve native interaction");
+                    assertEquals(velocityUpdates, player.velocityUpdates);
+                    assertEquals(.2f, player.getWalkSpeed());
+                    assertFalse(hit().isCancelled());
+                    assertTrue(player.swings.isEmpty());
+                }
+            }
+            entity.remove();
+        }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.MethodSource("blockPriorityCases")
+    void entityUseItemFallbackDoesNotActivateOrSpendTheStyleCooldown(String style, Material item) {
+        player.getInventory().setItemInMainHand(item == Material.AIR ? ItemStack.empty() : ItemStack.of(item));
+        choose(style);
+        world.aimed = (LivingEntity) world.spawnEntity(new Location(world, 0, 65, 2), org.bukkit.entity.EntityType.HORSE);
+        for (boolean sneaking : new boolean[]{false, true}) {
+            player.setSneaking(sneaking);
+            var event = new PlayerInteractEvent(player, Action.RIGHT_CLICK_AIR,
+                player.getInventory().getItemInMainHand(), null, org.bukkit.block.BlockFace.SELF, EquipmentSlot.HAND);
+            server.getPluginManager().callEvent(event);
+            assertEquals(Event.Result.DENY, event.useItemInHand());
+            assertFalse(hit().isCancelled());
+            assertEquals(.2f, player.getWalkSpeed());
+            assertEquals(new Vector(), player.getVelocity());
+            assertTrue(player.swings.isEmpty());
+        }
+        player.setSneaking(false);
+        world.aimed = style.equals("swordmaster") && item == Material.WOODEN_SWORD ? targetAt(0, 65, 2) : null;
+        click();
+        if (style.equals("royalguard")) assertEquals(0, player.getWalkSpeed());
+        else if (style.equals("trickster")) assertTrue(hit().isCancelled());
+        else if (item == Material.IRON_AXE) assertTrue(player.getVelocity().getY() > 0);
+        else assertTrue(world.aimed.getVelocity().getY() > 0);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"trickster", "royalguard"})
+    void staleEmptyHandSensorCannotStartAnAbilityWhenAimingAtAHorse(String style) {
+        player.getInventory().setItemInMainHand(ItemStack.empty());
+        choose(style);
+        server.getScheduler().performTicks(1);
+        Interaction stale = sensor();
+        world.aimed = (LivingEntity) world.spawnEntity(new Location(world, 0, 65, 2), org.bukkit.entity.EntityType.HORSE);
+        sensorClick(stale);
+        assertFalse(stale.isValid());
+        assertFalse(hit().isCancelled());
+        assertEquals(.2f, player.getWalkSpeed());
+        assertEquals(new Vector(), player.getVelocity());
+    }
+
+    @Test void entityPriorityDoesNotCancelProtectionOrStartAbilitiesOnDeniedInteractions() {
+        choose("trickster");
+        var horse = world.spawnEntity(new Location(world, 0, 65, 2), org.bukkit.entity.EntityType.HORSE);
+        for (var entity : java.util.List.of(horse, targetAt(0, 65, 2))) {
+            var event = new PlayerInteractEntityEvent(player, entity, EquipmentSlot.HAND);
+            event.setCancelled(true);
+            server.getPluginManager().callEvent(event);
+            assertTrue(event.isCancelled());
+            assertFalse(hit().isCancelled());
+            assertEquals(new Vector(), player.getVelocity());
+        }
+    }
+
+    @Test void combatEntityStillAcceptsRightClickAbilities() {
+        choose("trickster");
+        var event = new PlayerInteractEntityEvent(player, targetAt(0, 65, 2), EquipmentSlot.HAND);
+        server.getPluginManager().callEvent(event);
+        assertTrue(event.isCancelled());
+        assertTrue(hit().isCancelled());
+        assertTrue(player.getVelocity().getZ() > 0);
+    }
+
+    @Test void functionalEntityAimRespectsReachVisibilityAndBlockingGeometry() {
+        // Model the ray's reach explicitly: WorldMock has no real entity ray tracer.
+        world = new AimWorld() {
+            @Override public RayTraceResult rayTraceEntities(Location eye, Vector direction, double reach,
+                    double size, Predicate<? super Entity> filter) {
+                return aimed != null && eye.distance(aimed.getLocation()) <= reach
+                    ? super.rayTraceEntities(eye, direction, reach, size, filter) : null;
+            }
+        };
+        server.addWorld(world);
+        player.teleport(new Location(world, 0, 65, 0));
+        world.aimed = (LivingEntity) world.spawnEntity(new Location(world, 0, 65, 2), org.bukkit.entity.EntityType.HORSE);
+        assertTrue(EntityInteractionPriority.aimedAt(player, entity -> false));
+        assertFalse(EntityInteractionPriority.aimedAt(player, entity -> entity == world.aimed));
+        world.solidAim = true;
+        assertFalse(EntityInteractionPriority.aimedAt(player, entity -> false));
+        world.solidAim = false;
+        player.hideEntity(plugin, world.aimed);
+        assertFalse(EntityInteractionPriority.aimedAt(player, entity -> false));
+        player.showEntity(plugin, world.aimed);
+        world.aimed.teleport(new Location(world, 0, 65, 4));
+        assertFalse(EntityInteractionPriority.aimedAt(player, entity -> false));
+        player.entityReach = new org.mockbukkit.mockbukkit.attribute.AttributeInstanceMock(Attribute.ENTITY_INTERACTION_RANGE, 6);
+        assertTrue(EntityInteractionPriority.aimedAt(player, entity -> false));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.MethodSource("blockPriorityCases")
     void functionalBlocksHavePriorityAcrossStylesItemsAndSneaking(String style, Material item) {
         player.getInventory().setItemInMainHand(item == Material.AIR ? ItemStack.empty() : ItemStack.of(item));
         choose(style);
@@ -1022,6 +1151,8 @@ class CombatRegressionTest {
             Material.STONE_BUTTON, Material.LEVER, Material.ANVIL, Material.OAK_SIGN)) {
             block.setType(type);
             for (boolean sneak : new boolean[]{false, true}) {
+                // Trickster's new explicit Shift+RMB command teleports instead; covered separately.
+                if (style.equals("trickster") && sneak) continue;
                 player.setSneaking(sneak);
                 var event = new PlayerInteractEvent(player, Action.RIGHT_CLICK_BLOCK,
                     player.getInventory().getItemInMainHand(), block, org.bukkit.block.BlockFace.NORTH, EquipmentSlot.HAND);

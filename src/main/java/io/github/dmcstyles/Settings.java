@@ -7,10 +7,10 @@ record Settings(int guardPrepare, int guardPerfectUntil, int guardRecovery, doub
                 double launcherHeight, double launcherDamage, int launcherCooldown,
                 double axeHeight, double axeWidth, double axeVerticalReach, int axeStun, int dualDuration, int dualCooldown,
                 boolean emptyHandEnabled, int emptyHandReleaseGrace, int launcherWear, int dualWear, int axeWear,
-                ReleaseSettings release) {
+                ReleaseSettings release, TeleportSettings teleport) {
     static boolean migrate(FileConfiguration c) {
         int version = c.getInt("config-version", 1);
-        if (version >= 6) return false;
+        if (version >= 7) return false;
         if (version < 3) {
             if (version < 2) {
                 int previousPerfect = c.getInt("royalguard.perfect-until-ticks", 8);
@@ -47,7 +47,9 @@ record Settings(int guardPrepare, int guardPerfectUntil, int guardRecovery, doub
             java.util.Map.entry("full-charge-bonus", 8), java.util.Map.entry("self-damage", 10),
             java.util.Map.entry("armor-durability-cost", 1));
         releaseDefaults.forEach((key, value) -> { if (!c.contains(release + key, true)) c.set(release + key, value); });
-        c.set("config-version", 6);
+        if (!c.contains("trickster.teleport.range", true)) c.set("trickster.teleport.range", 8.0);
+        if (!c.contains("trickster.teleport.cooldown-seconds", true)) c.set("trickster.teleport.cooldown-seconds", 5.0);
+        c.set("config-version", 7);
         return true;
     }
 
@@ -66,7 +68,7 @@ record Settings(int guardPrepare, int guardPerfectUntil, int guardRecovery, doub
             c.getInt("swordmaster.dual-duration-ticks"), c.getInt("swordmaster.dual-cooldown-after-ticks"),
             c.getBoolean("empty-hand.enabled", true), c.getInt("empty-hand.release-grace-ticks", 5),
             c.getInt("swordmaster.launcher-durability-cost", 2), c.getInt("swordmaster.dual-hit-durability-cost", 2),
-            c.getInt("swordmaster.axe-durability-cost", 3), ReleaseSettings.load(c));
+            c.getInt("swordmaster.axe-durability-cost", 3), ReleaseSettings.load(c), TeleportSettings.load(c));
         if (s.guardPrepare < 1 || s.guardPerfectUntil < s.guardPrepare || s.guardRecovery < 1
             || !unit(s.guardDamage) || !positive(s.dashImpulse, 4) || !unit(s.dashLift) || !unit(s.dashCarry)
             || s.dashDuration < 1 || s.dashDuration > 200

@@ -63,6 +63,7 @@ import org.bukkit.event.player.PlayerGameModeChangeEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerSwapHandItemsEvent;
 import org.bukkit.event.player.PlayerTeleportEvent;
+import org.bukkit.event.player.PlayerToggleSneakEvent;
 import org.bukkit.inventory.EquipmentSlot;
 import org.bukkit.inventory.ItemStack;
 import org.bukkit.persistence.PersistentDataType;
@@ -87,7 +88,10 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
     private NamespacedKey comboGravityKey;
     private NamespacedKey releaseChargeKey;
     private ReleaseDamage releaseDamage;
+    private TeleportOutline teleportOutline;
+    private NamespacedKey teleportCooldownKey;
     java.util.function.LongSupplier releaseClock = System::nanoTime;
+    java.util.function.LongSupplier teleportClock = System::currentTimeMillis;
 
     private static final class PendingHit {
         final UUID attacker;
@@ -111,6 +115,8 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         comboGravityKey = new NamespacedKey(this, "combo_original_gravity");
         releaseChargeKey = new NamespacedKey(this, "release_charge");
         releaseDamage = new ReleaseDamage();
+        teleportOutline = new TeleportOutline(this);
+        teleportCooldownKey = new NamespacedKey(this, "trickster_teleport_ready_at");
         items = new StyleItems(this);
         emptyHandInput = new EmptyHandInput(this);
         Objects.requireNonNull(getCommand("style")).setExecutor(this);
@@ -139,6 +145,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         }
         states.clear();
         emptyHandInput.close();
+        teleportOutline.close();
     }
 
     private PlayerState state(Player p) {
@@ -147,6 +154,10 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
             Style saved = Style.parse(p.getPersistentDataContainer().getOrDefault(styleKey, PersistentDataType.STRING, "off"));
             s.style = saved == null ? Style.OFF : saved;
             s.releaseCharge = Math.clamp(p.getPersistentDataContainer().getOrDefault(releaseChargeKey, PersistentDataType.INTEGER, 0), 0, 4);
+            s.teleportReadyAtMillis = p.getPersistentDataContainer().getOrDefault(teleportCooldownKey, PersistentDataType.LONG, 0L);
+            if (s.teleportReadyAtMillis > teleportClock.getAsLong()) {
+                s.teleportCooldown.startMillis("Телепорт", s.teleportReadyAtMillis - settings.teleport().cooldownMillis(), s.teleportReadyAtMillis);
+            }
             return s;
         });
     }
@@ -168,6 +179,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
             if (s.comboStart >= 0) advanceCombo(p, s);
             if (s.axeStart >= 0) advanceAxe(p, s);
             if (s.release != null) advanceRelease(p, s, p.getLocation());
+            updateTeleportPreview(p, s, p.isSneaking());
             emptyHandInput.update(p, settings.emptyHandEnabled() && emptyHandStyle(s.style)
                 && p.getInventory().getItemInMainHand().isEmpty() && offhandAllowed(p, s.style)
                 && p.hasPermission("dmcstyles.use") && !p.isInsideVehicle() && !p.isFlying()
@@ -195,6 +207,10 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         if (!debug) return;
         CooldownDisplay cooldown = s.cooldowns.get(s.style);
         Component bar = cooldown == null ? null : cooldown.render(tick);
+        if (s.style == Style.TRICKSTER) {
+            Component teleport = s.teleportCooldown.render(teleportClock.getAsLong());
+            if (teleport != null) bar = bar == null ? teleport : bar.append(Component.text("  ·  ", NamedTextColor.DARK_GRAY)).append(teleport);
+        }
         if (s.style == Style.ROYALGUARD && (s.releaseCharge > 0 || s.guardHeld || s.release != null
             || (s.debugMessage != null && tick < s.debugMessageUntil))) {
             Component charge = Component.text("Заряд [", NamedTextColor.GRAY)
@@ -243,6 +259,100 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         ItemStack off = p.getInventory().getItemInOffHand();
         return off.isEmpty() || style == Style.SWORDMASTER && StyleItems.sword(off)
             && StyleItems.sword(p.getInventory().getItemInMainHand());
+    }
+
+    private boolean teleportGesture(Player p, PlayerState s) {
+        return s.style == Style.TRICKSTER && p.isSneaking();
+    }
+
+    private boolean teleportAvailable(Player p, PlayerState s) {
+        ItemStack main = p.getInventory().getItemInMainHand();
+        return s.style == Style.TRICKSTER && !p.isDead() && !s.busy(tick) && !s.teleportInProgress
+            && p.hasPermission("dmcstyles.use") && offhandAllowed(p, s.style)
+            && (items.supported(main) || (main.isEmpty() && settings.emptyHandEnabled()))
+            && !p.isInsideVehicle() && !p.isFlying() && !p.isGliding() && p.getGameMode() != GameMode.SPECTATOR;
+    }
+
+    private void updateTeleportPreview(Player p, PlayerState s, boolean sneaking) {
+        updateTeleportPreview(p, s, sneaking, null);
+    }
+
+    private void updateTeleportPreview(Player p, PlayerState s, boolean sneaking, Location view) {
+        if (!sneaking || !teleportAvailable(p, s)) { teleportOutline.remove(p); return; }
+        var target = view == null ? TeleportTargeting.select(p, settings.teleport().range())
+            : TeleportTargeting.select(p, settings.teleport().range(), view);
+        TeleportOutline.Status status = !target.valid() ? TeleportOutline.Status.BLOCKED
+            : teleportClock.getAsLong() < s.teleportReadyAtMillis ? TeleportOutline.Status.COOLDOWN : TeleportOutline.Status.READY;
+        teleportOutline.show(p, target.block(), status);
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void teleportPreviewMove(PlayerMoveEvent event) {
+        if (event instanceof PlayerTeleportEvent
+            || (!event.hasChangedOrientation() && !event.hasChangedPosition())) return;
+        Player p = event.getPlayer();
+        if (p.isSneaking() && state(p).style == Style.TRICKSTER) {
+            updateTeleportPreview(p, state(p), true, event.getTo());
+        }
+    }
+
+    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
+    public void sneak(PlayerToggleSneakEvent event) {
+        updateTeleportPreview(event.getPlayer(), state(event.getPlayer()), event.isSneaking());
+    }
+
+    private void teleportTrickster(Player p, PlayerState s) {
+        if (!teleportAvailable(p, s)) return;
+        long now = teleportClock.getAsLong();
+        if (now < s.teleportReadyAtMillis) {
+            feedback(p, s, String.format(Locale.ROOT, "Телепорт: КД %.1f с", (s.teleportReadyAtMillis - now) / 1000.0));
+            return;
+        }
+        // Always recheck the aim/world on click; never trust last tick's green frame.
+        var target = TeleportTargeting.select(p, settings.teleport().range());
+        if (!target.valid()) { feedback(p, s, "Телепорт: " + target.problem()); return; }
+        Location from = p.getLocation();
+        boolean success;
+        s.teleportInProgress = true;
+        s.teleportDestination = target.destination().clone();
+        s.teleportSupport = target.block();
+        try {
+            success = p.teleport(target.destination(), PlayerTeleportEvent.TeleportCause.PLUGIN);
+        } finally {
+            s.teleportInProgress = false;
+            s.teleportDestination = null;
+            s.teleportSupport = null;
+        }
+        if (!success || !p.getWorld().equals(target.destination().getWorld())
+            || p.getLocation().distanceSquared(target.destination()) > 1.0E-6) {
+            feedback(p, s, "Телепорт отменён");
+            return;
+        }
+        now = teleportClock.getAsLong();
+        s.teleportReadyAtMillis = now + settings.teleport().cooldownMillis();
+        p.getPersistentDataContainer().set(teleportCooldownKey, PersistentDataType.LONG, s.teleportReadyAtMillis);
+        s.teleportCooldown.startMillis("Телепорт", now, s.teleportReadyAtMillis);
+        p.setVelocity(new Vector());
+        p.setFallDistance(0);
+        emptyHandInput.remove(p);
+        teleportOutline.remove(p);
+        from.getWorld().playSound(from, Sound.ENTITY_ENDERMAN_TELEPORT, .6f, 1.4f);
+        p.getWorld().playSound(p.getLocation(), Sound.ENTITY_ENDERMAN_TELEPORT, .6f, 1.4f);
+        renderDebugBar(p, s);
+    }
+
+    @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
+    public void validateTricksterTeleport(PlayerTeleportEvent event) {
+        PlayerState s = state(event.getPlayer());
+        if (!s.teleportInProgress) return;
+        Location destination = event.getTo();
+        var target = s.teleportSupport == null ? null : TeleportTargeting.onBlock(event.getPlayer(), s.teleportSupport, settings.teleport().range());
+        if (destination == null || s.teleportDestination == null || target == null || !target.valid()
+            || !destination.getWorld().equals(s.teleportDestination.getWorld())
+            || destination.distanceSquared(s.teleportDestination) > 1.0E-6
+            || destination.distanceSquared(target.destination()) > 1.0E-6
+            || destination.distanceSquared(event.getFrom()) > settings.teleport().range() * settings.teleport().range() + 1.0E-9
+            || TeleportTargeting.obstruction(event.getPlayer(), destination) != null) event.setCancelled(true);
     }
 
     private boolean activate(Player p) {
@@ -774,6 +884,23 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         boolean empty = p.getInventory().getItemInMainHand().isEmpty();
         if (s.style == Style.OFF || (!items.supported(p.getInventory().getItemInMainHand())
             && !(empty && emptyHandStyle(s.style) && settings.emptyHandEnabled()))) return;
+        if (e.getAction() == Action.RIGHT_CLICK_AIR && EntityInteractionPriority.aimedAt(p, emptyHandInput::isSensor)) {
+            // A native entity interaction can be followed by a use-item packet. Do not let
+            // that fallback spend a cooldown or raise a prepared Royalguard weapon.
+            emptyHandInput.remove(p);
+            e.setUseItemInHand(Event.Result.DENY);
+            return;
+        }
+        if (teleportGesture(p, s)) {
+            // Shift+RMB is the explicit teleport command. Ordinary RMB still gives functional
+            // blocks priority. Never override an interaction denied by another plugin.
+            if ((e.getAction() == Action.RIGHT_CLICK_BLOCK && e.useInteractedBlock() == Event.Result.DENY)
+                || e.useItemInHand() == Event.Result.DENY) return;
+            e.setUseInteractedBlock(Event.Result.DENY);
+            e.setUseItemInHand(Event.Result.DENY);
+            teleportTrickster(p, s);
+            return;
+        }
         if (BlockInteractionPriority.functional(e.getClickedBlock())
             || (e.getAction() == Action.RIGHT_CLICK_AIR && BlockInteractionPriority.aimedAt(p))) {
             // Leave block permissions (including protection-plugin DENY) untouched. Suppress
@@ -803,6 +930,17 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
             return;
         }
         if (e.getHand() != EquipmentSlot.HAND || state(e.getPlayer()).style == Style.OFF) return;
+        if (EntityInteractionPriority.functional(e.getRightClicked())) {
+            emptyHandInput.remove(e.getPlayer());
+            return;
+        }
+        ItemStack main = e.getPlayer().getInventory().getItemInMainHand();
+        if (teleportGesture(e.getPlayer(), state(e.getPlayer()))
+            && (items.supported(main) || (main.isEmpty() && settings.emptyHandEnabled()))) {
+            e.setCancelled(true);
+            teleportTrickster(e.getPlayer(), state(e.getPlayer()));
+            return;
+        }
         if (e.getPlayer().getInventory().getItemInMainHand().isEmpty()) {
             if (emptyHandStyle(state(e.getPlayer()).style) && settings.emptyHandEnabled()) {
                 e.setCancelled(true);
@@ -811,7 +949,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
             return;
         }
         if (!items.supported(e.getPlayer().getInventory().getItemInMainHand())) return;
-        // Suppress trading/mounting when the same RMB is used for a combat ability.
+        // Non-functional combat targets still accept RMB abilities.
         e.setCancelled(true);
         activate(e.getPlayer());
         // The subsequent native use-item packet starts holding. activate() is idempotent while busy.
@@ -825,6 +963,8 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
     private void emptyHandPress(Player p) {
         PlayerState s = state(p);
         if (!settings.emptyHandEnabled() || !emptyHandStyle(s.style) || !p.getInventory().getItemInMainHand().isEmpty()) return;
+        if (EntityInteractionPriority.aimedAt(p, emptyHandInput::isSensor)) { emptyHandInput.remove(p); return; }
+        if (teleportGesture(p, s)) { teleportTrickster(p, s); return; }
         // A fast camera turn can hit the previous tick's private sensor. Recheck the actual
         // block aim before updating the heartbeat or spending an ability cooldown.
         if (BlockInteractionPriority.aimedAt(p)) { emptyHandInput.remove(p); return; }
@@ -862,6 +1002,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void teleport(PlayerTeleportEvent e) {
         PlayerState s = state(e.getPlayer());
+        teleportOutline.remove(e.getPlayer());
         s.release = null;
         if (s.guardHeld) endGuard(e.getPlayer(), s);
         endCombo(e.getPlayer(), s);
@@ -916,6 +1057,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         state(e.getPlayer());
     }
     @EventHandler public void quit(PlayerQuitEvent e) {
+        teleportOutline.remove(e.getPlayer());
         endCombo(e.getPlayer(), state(e.getPlayer()));
         emptyHandInput.remove(e.getPlayer());
         movementLock.update(e.getPlayer(), false);
@@ -923,6 +1065,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         states.remove(e.getPlayer().getUniqueId());
     }
     @EventHandler public void death(PlayerDeathEvent e) {
+        teleportOutline.remove(e.getPlayer());
         e.getPlayer().getPersistentDataContainer().remove(releaseChargeKey);
         endCombo(e.getPlayer(), state(e.getPlayer()));
         emptyHandInput.remove(e.getPlayer());
@@ -934,6 +1077,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
 
     @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
     public void gameMode(PlayerGameModeChangeEvent e) {
+        teleportOutline.remove(e.getPlayer());
         PlayerState s = state(e.getPlayer());
         s.release = null;
         if (s.hovering()) endCombo(e.getPlayer(), s);
@@ -973,6 +1117,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         if (args.length == 0 || args.length == 1 && args[0].equalsIgnoreCase("status")) {
             message(p, Component.text("Стиль: " + s.style.title + ". /style <royalguard|trickster|swordmaster|off>", NamedTextColor.AQUA));
             message(p, "Активация: ПКМ. Вторая рука пустая; для серии Swordmaster — второй меч.");
+            message(p, "Trickster: Shift + ПКМ — телепорт по прицелу, до " + settings.teleport().range() + " блоков.");
             return true;
         }
         if (args.length != 1) { message(p, "Использование: /style <royalguard|trickster|swordmaster|off>"); return true; }
@@ -987,6 +1132,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         p.getPersistentDataContainer().set(styleKey, PersistentDataType.STRING, selected.name());
         s.emptyHandUntil = 0;
         emptyHandInput.remove(p);
+        teleportOutline.remove(p);
         items.synchronize(p, selected == Style.ROYALGUARD);
         message(p, Component.text("Стиль: " + selected.title, NamedTextColor.AQUA));
         return true;

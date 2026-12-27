@@ -1,5 +1,5 @@
 # Durations use server ticks: 20 ticks = 1 second at 20 TPS.
-config-version: 6
+config-version: 7
 debug: false
 empty-hand:
   enabled: true
@@ -25,6 +25,10 @@ royalguard:
     self-damage: 10.0
     armor-durability-cost: 1
 trickster:
+  teleport:
+    range: 8.0
+    # Real seconds, independent of server TPS. Separate from the normal dash cooldown.
+    cooldown-seconds: 5.0
   # One velocity impulse; distance is determined by vanilla physics.
   impulse-strength: 0.9
   vertical-boost: 0.22
