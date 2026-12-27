@@ -1,6 +1,10 @@
 # Durations use server ticks: 20 ticks = 1 second at 20 TPS.
-config-version: 7
+config-version: 8
 debug: false
+hud:
+  # Install DMCStyles-HUD-26.3.zip on the client for the top-right custom font/ring.
+  # Without the pack the client shows a plain colored S/T/R above the hotbar.
+  enabled: true
 empty-hand:
   enabled: true
   # Vanilla repeats entity interactions every ~4 ticks; there is no empty-hand RMB release packet.

@@ -432,6 +432,7 @@ class TricksterTeleportTest {
     }
 
     @Test void debugTeleportBarUsesRealMillisecondsAndDisablingDebugKeepsTheOutline() {
+        plugin.getConfig().set("hud.enabled", false);
         player.setOp(true);
         server.dispatchCommand(player, "style debug on");
         aim(6);

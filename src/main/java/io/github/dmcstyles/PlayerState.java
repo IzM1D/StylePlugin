@@ -40,6 +40,9 @@ final class PlayerState {
     net.kyori.adventure.text.Component debugMessage;
     long debugMessageUntil;
     boolean debugBarVisible;
+    net.kyori.adventure.text.Component lastOverlay;
+    long overlaySentAt = Long.MIN_VALUE;
+    final StyleHudTransition hudTransition = new StyleHudTransition();
 
     CooldownDisplay cooldown(Style style) { return cooldowns.computeIfAbsent(style, ignored -> new CooldownDisplay()); }
 

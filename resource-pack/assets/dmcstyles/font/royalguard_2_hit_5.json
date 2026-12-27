@@ -1,0 +1,6 @@
+{
+  "providers": [
+    {"type": "space", "advances": {" ": -65}},
+    {"type": "bitmap", "file": "dmcstyles:font/royalguard_2_hit_5.png", "ascent": 8, "height": 64, "chars": ["R"]}
+  ]
+}

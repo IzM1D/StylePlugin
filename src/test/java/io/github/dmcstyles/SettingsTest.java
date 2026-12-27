@@ -79,7 +79,7 @@ class SettingsTest {
         assertTrue(Settings.migrate(c));
         assertEquals(14, Settings.load(c).dualDuration());
         assertFalse(c.getBoolean("debug"));
-        assertEquals(7, c.getInt("config-version"));
+        assertEquals(8, c.getInt("config-version"));
         assertFalse(Settings.migrate(c));
     }
 
@@ -156,7 +156,7 @@ class SettingsTest {
         assertTrue(Settings.migrate(config));
         assertEquals(6.5, Settings.load(config).teleport().range());
         assertEquals(5000, Settings.load(config).teleport().cooldownMillis());
-        assertEquals(7, config.getInt("config-version"));
+        assertEquals(8, config.getInt("config-version"));
         assertFalse(Settings.migrate(config));
     }
 
@@ -167,5 +167,20 @@ class SettingsTest {
         config.set("trickster.teleport.range", 8);
         config.set("trickster.teleport.cooldown-seconds", 0);
         assertThrows(IllegalArgumentException.class, () -> Settings.load(config));
+    }
+
+    @Test void hudMigrationAddsEnabledSettingAndPreservesAnExplicitOptOut() {
+        var config = defaults();
+        config.set("config-version", 7);
+        config.set("hud", null);
+        config.set("royalguard.release.normal-damage", 9);
+        assertTrue(Settings.migrate(config));
+        assertTrue(config.getBoolean("hud.enabled"));
+        assertEquals(9, Settings.load(config).release().normalDamage());
+        config.set("config-version", 7);
+        config.set("hud.enabled", false);
+        assertTrue(Settings.migrate(config));
+        assertFalse(config.getBoolean("hud.enabled"));
+        assertFalse(Settings.migrate(config));
     }
 }

@@ -139,6 +139,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         if (items == null) return;
         for (Player p : Bukkit.getOnlinePlayers()) {
             endCombo(p, state(p));
+            clearOverlay(p, state(p));
             if (items.prepared(p.getInventory().getItemInMainHand())) p.clearActiveItem();
             items.restoreInventory(p);
             movementLock.update(p, false);
@@ -166,7 +167,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         tick++;
         for (Player p : Bukkit.getOnlinePlayers()) {
             PlayerState s = state(p);
-            if (p.isDead()) continue;
+            if (p.isDead()) { clearOverlay(p, s); continue; }
             items.synchronize(p, s.style == Style.ROYALGUARD && p.hasPermission("dmcstyles.use"));
             if (s.guardHeld && (!offhandAllowed(p, s.style) || !p.hasPermission("dmcstyles.use"))) endGuard(p, s);
             if (s.guardHeld && s.emptyHandGuard && tick >= s.emptyHandUntil) endGuard(p, s);
@@ -184,7 +185,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
                 && p.getInventory().getItemInMainHand().isEmpty() && offhandAllowed(p, s.style)
                 && p.hasPermission("dmcstyles.use") && !p.isInsideVehicle() && !p.isFlying()
                 && p.getGameMode() != GameMode.SPECTATOR);
-            renderDebugBar(p, s);
+            renderOverlay(p, s);
         }
     }
 
@@ -200,11 +201,11 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         s.debugMessage = message;
         CooldownDisplay cooldown = s.cooldowns.get(s.style);
         s.debugMessageUntil = cooldown == null ? tick + 20 : cooldown.messageUntil(tick);
-        renderDebugBar(p, s);
+        renderOverlay(p, s);
     }
 
-    private void renderDebugBar(Player p, PlayerState s) {
-        if (!debug) return;
+    private Component debugBar(Player p, PlayerState s) {
+        if (!debug) return Component.empty();
         CooldownDisplay cooldown = s.cooldowns.get(s.style);
         Component bar = cooldown == null ? null : cooldown.render(tick);
         if (s.style == Style.TRICKSTER) {
@@ -223,13 +224,30 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
             bar = bar == null ? s.debugMessage : bar.append(Component.text("  ·  ", NamedTextColor.DARK_GRAY))
                 .append(s.debugMessage);
         }
-        if (bar != null) {
-            p.sendActionBar(bar);
-            s.debugBarVisible = true;
-        } else if (s.debugBarVisible) {
-            p.sendActionBar(Component.empty());
-            s.debugBarVisible = false;
+        return bar == null ? Component.empty() : bar;
+    }
+
+    private void renderOverlay(Player p, PlayerState s) {
+        boolean hudVisible = getConfig().getBoolean("hud.enabled", true) && p.hasPermission("dmcstyles.use") && !p.isDead();
+        if (!hudVisible) s.hudTransition.clear();
+        Component hud = hudVisible ? s.hudTransition.render(s.style, s.releaseCharge, tick) : Component.empty();
+        Component diagnostics = debugBar(p, s);
+        s.debugBarVisible = !diagnostics.equals(Component.empty());
+        // An empty parent prevents the HUD's font/color from leaking into debug text.
+        Component overlay = hud.equals(Component.empty()) ? diagnostics : Component.empty().append(hud).append(diagnostics);
+        boolean visible = !overlay.equals(Component.empty());
+        if (!overlay.equals(s.lastOverlay) || s.debugBarVisible || visible && tick - s.overlaySentAt >= 20) {
+            if (visible || s.lastOverlay != null && !s.lastOverlay.equals(Component.empty())) p.sendActionBar(overlay);
+            s.lastOverlay = overlay;
+            s.overlaySentAt = tick;
         }
+    }
+
+    private void clearOverlay(Player p, PlayerState s) {
+        s.hudTransition.clear();
+        if (s.lastOverlay != null && !s.lastOverlay.equals(Component.empty())) p.sendActionBar(Component.empty());
+        s.lastOverlay = Component.empty();
+        s.debugBarVisible = false;
     }
 
     private void clearDebugBars() {
@@ -238,7 +256,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
             s.debugMessage = null;
             s.debugMessageUntil = 0;
             s.debugBarVisible = false;
-            player.sendActionBar(Component.empty());
+            renderOverlay(player, s);
         }
     }
 
@@ -338,7 +356,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         teleportOutline.remove(p);
         from.getWorld().playSound(from, Sound.ENTITY_ENDERMAN_TELEPORT, .6f, 1.4f);
         p.getWorld().playSound(p.getLocation(), Sound.ENTITY_ENDERMAN_TELEPORT, .6f, 1.4f);
-        renderDebugBar(p, s);
+        renderOverlay(p, s);
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -397,7 +415,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
                 s.dashDirection = dashDirection(p);
                 applyDashImpulse(p, s);
                 p.getWorld().playSound(p.getLocation(), Sound.ENTITY_PLAYER_ATTACK_SWEEP, .7f, 1.7f);
-                renderDebugBar(p, s);
+                renderOverlay(p, s);
                 return true;
             }
             case SWORDMASTER -> {
@@ -420,7 +438,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
                     movementLock.update(p, true);
                     p.clearActiveItem();
                     advanceCombo(p, s);
-                    renderDebugBar(p, s);
+                    renderOverlay(p, s);
                     return true;
                 }
                 if (StyleItems.sword(main)) {
@@ -439,7 +457,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
                         }
                         victim.getWorld().spawnParticle(Particle.SWEEP_ATTACK, victim.getLocation().add(0, 1, 0), 1);
                     }
-                    renderDebugBar(p, s);
+                    renderOverlay(p, s);
                     return true;
                 }
                 if (StyleItems.axe(main)) {
@@ -454,7 +472,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
                     motion.setY(launchVelocity(p, settings.axeHeight()));
                     p.setVelocity(motion);
                     p.swingMainHand();
-                    renderDebugBar(p, s);
+                    renderOverlay(p, s);
                     return true;
                 }
                 feedback(p, s, "Swordmaster: нужен меч или топор");
@@ -1057,6 +1075,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         state(e.getPlayer());
     }
     @EventHandler public void quit(PlayerQuitEvent e) {
+        clearOverlay(e.getPlayer(), state(e.getPlayer()));
         teleportOutline.remove(e.getPlayer());
         endCombo(e.getPlayer(), state(e.getPlayer()));
         emptyHandInput.remove(e.getPlayer());
@@ -1065,6 +1084,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         states.remove(e.getPlayer().getUniqueId());
     }
     @EventHandler public void death(PlayerDeathEvent e) {
+        clearOverlay(e.getPlayer(), state(e.getPlayer()));
         teleportOutline.remove(e.getPlayer());
         e.getPlayer().getPersistentDataContainer().remove(releaseChargeKey);
         endCombo(e.getPlayer(), state(e.getPlayer()));
@@ -1126,9 +1146,10 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         if (s.busy(tick)) { message(p, "Сначала закончи активный приём или выход из блока."); return true; }
         p.clearActiveItem();
         items.restoreInventory(p);
+        s.hudTransition.switchStyle(s.style, selected, s.releaseCharge, tick);
         s.style = selected;
         s.debugMessage = null;
-        renderDebugBar(p, s);
+        renderOverlay(p, s);
         p.getPersistentDataContainer().set(styleKey, PersistentDataType.STRING, selected.name());
         s.emptyHandUntil = 0;
         emptyHandInput.remove(p);

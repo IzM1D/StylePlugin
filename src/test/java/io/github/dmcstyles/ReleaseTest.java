@@ -100,6 +100,31 @@ class ReleaseTest {
 
     int charge() { return player.getPersistentDataContainer().getOrDefault(new NamespacedKey(plugin, "release_charge"), PersistentDataType.INTEGER, 0); }
 
+    private net.kyori.adventure.text.Component hud() {
+        net.kyori.adventure.text.Component value, last = null;
+        while ((value = player.nextActionBar()) != null) last = value;
+        assertNotNull(last, "Expected a HUD update");
+        return last.equals(net.kyori.adventure.text.Component.empty()) ? last : last.children().getFirst();
+    }
+
+    @Test void hudFollowsEveryRealParryAndClearsChargeAtRelease() {
+        assertEquals(StyleHud.render(Style.ROYALGUARD, 0), hud());
+        var attacker = target(5, 5);
+        guard();
+        server.getScheduler().performTicks(1);
+        for (int step = 1; step <= 4; step++) {
+            assertTrue(enemyHit(attacker).isCancelled());
+            server.getScheduler().performTicks(1);
+            assertEquals(step, charge());
+            assertEquals(StyleHud.render(Style.ROYALGUARD, step), hud());
+        }
+        server.getScheduler().performTicks(5);
+        forward(true);
+        server.getScheduler().performTicks(1);
+        assertEquals(0, charge());
+        assertEquals(StyleHud.render(Style.ROYALGUARD, 0), hud());
+    }
+
     void parry(int count) {
         var attacker = target(5, 5);
         guard();
@@ -398,15 +423,24 @@ class ReleaseTest {
     @Test void chargeSurvivesRelogButIsClearedOnDeath() {
         parry(3);
         assertEquals(3, charge());
+        server.getScheduler().performTicks(1);
+        assertEquals(StyleHud.render(Style.ROYALGUARD, 3), hud());
         // MockBukkit cannot restore item data components on quit. This test concerns charge persistence.
         player.getInventory().getItemInMainHand().editPersistentDataContainer(data ->
             data.remove(new NamespacedKey(plugin, "original_use_v1")));
         plugin.quit(new org.bukkit.event.player.PlayerQuitEvent(player, (String) null));
         plugin.join(new org.bukkit.event.player.PlayerJoinEvent(player, (String) null));
         assertEquals(3, charge());
+        server.getScheduler().performTicks(1);
+        assertEquals(StyleHud.render(Style.ROYALGUARD, 3), hud());
+        player.getInventory().getItemInMainHand().editPersistentDataContainer(data ->
+            data.remove(new NamespacedKey(plugin, "original_use_v1")));
         plugin.death(new org.bukkit.event.entity.PlayerDeathEvent(player, DamageSource.builder(DamageType.GENERIC).build(),
             new java.util.ArrayList<>(), 0, (String) null));
         assertEquals(0, charge());
+        assertEquals(net.kyori.adventure.text.Component.empty(), hud());
+        server.getScheduler().performTicks(1);
+        assertEquals(StyleHud.render(Style.ROYALGUARD, 0), hud());
     }
 
     @Test void releaseRunsInTheHorizontalLookDirectionAndDoesNotResetFallingSpeed() {
@@ -431,7 +465,7 @@ class ReleaseTest {
         forward(true);
         move(0, 3);
         assertEquals(92, enemy.getHealth());
-        assertEquals("", lastBar());
+        assertEquals("R ", lastBar());
         assertNull(player.nextMessage());
     }
 

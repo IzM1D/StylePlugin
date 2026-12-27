@@ -835,6 +835,7 @@ class CombatRegressionTest {
     }
 
     @Test void debugDashBarFillsAtActualCooldownAndDisappearsAfterReady() {
+        plugin.getConfig().set("hud.enabled", false);
         enableDebug();
         choose("trickster");
         click();
@@ -873,6 +874,7 @@ class CombatRegressionTest {
     }
 
     @Test void debugComboBarIncludesRecoveryAndOffStopsAllUpdates() {
+        plugin.getConfig().set("hud.enabled", false);
         enableDebug();
         startAirCombo();
         assertTrue(lastActionBar().contains("Два меча"));
@@ -890,6 +892,7 @@ class CombatRegressionTest {
     }
 
     @Test void debugCanBeEnabledDuringCooldownAndStyleSwitchKeepsOriginalTimer() {
+        plugin.getConfig().set("hud.enabled", false);
         choose("trickster");
         click();
         server.getScheduler().performTicks(4);

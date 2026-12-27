@@ -269,6 +269,8 @@ class PluginTest {
     }
 
     @Test void debugOffSuppressesChatAndActionBarsAndDebugCanBeToggled() {
+        // This test checks the optional diagnostics; the independent style HUD has its own tests.
+        plugin.getConfig().set("hud.enabled", false);
         assertFalse(plugin.getConfig().getBoolean("debug"));
         select("royalguard");
         click();
@@ -290,5 +292,122 @@ class PluginTest {
         server.dispatchCommand(player, "style status");
         assertNull(player.nextMessage());
         assertNull(player.nextActionBar());
+    }
+
+    private net.kyori.adventure.text.Component lastOverlay() {
+        net.kyori.adventure.text.Component value, last = null;
+        while ((value = player.nextActionBar()) != null) last = value;
+        return last;
+    }
+
+    @Test void hudSelectsTheRequestedLettersColorsAndHidesForOff() {
+        // Avoid unrelated native item-component restoration, which MockBukkit does not implement.
+        player.getInventory().setItemInMainHand(ItemStack.of(Material.STICK));
+        select("swordmaster");
+        assertEquals(StyleHud.render(Style.SWORDMASTER, 0), lastOverlay().children().getFirst());
+        select("trickster");
+        server.getScheduler().performTicks(StyleHudTransition.POP_TICKS);
+        assertEquals(StyleHud.render(Style.TRICKSTER, 0), lastOverlay().children().getFirst());
+        select("royalguard");
+        server.getScheduler().performTicks(StyleHudTransition.POP_TICKS);
+        assertEquals(StyleHud.render(Style.ROYALGUARD, 0), lastOverlay().children().getFirst());
+        assertNull(player.nextMessage());
+        select("off");
+        assertEquals(net.kyori.adventure.text.Component.empty(), lastOverlay());
+        server.getScheduler().performTicks(25);
+        assertNull(lastOverlay());
+    }
+
+    @Test void hudRefreshesOncePerSecondWhileDebugIsOff() {
+        select("trickster");
+        var first = lastOverlay();
+        server.getScheduler().performTicks(19);
+        assertNull(lastOverlay());
+        server.getScheduler().performTicks(1);
+        assertEquals(first, lastOverlay());
+        server.getScheduler().performTicks(1);
+        assertNull(lastOverlay());
+    }
+
+    @Test void disablingDebugKeepsHudAndDoesNotApplyItsFontToDiagnostics() {
+        select("trickster");
+        lastOverlay();
+        player.setOp(true);
+        server.dispatchCommand(player, "style debug on");
+        click();
+        var combined = lastOverlay();
+        assertEquals(StyleHud.render(Style.TRICKSTER, 0), combined.children().getFirst());
+        assertNull(combined.font());
+        assertNull(combined.children().get(1).font());
+        server.dispatchCommand(player, "style debug off");
+        var hudOnly = lastOverlay();
+        assertEquals(StyleHud.render(Style.TRICKSTER, 0), hudOnly.children().getFirst());
+        assertEquals("T ", net.kyori.adventure.text.serializer.plain.PlainTextComponentSerializer.plainText().serialize(hudOnly));
+    }
+
+    @Test void hudCanBeDisabledAndClearsWhenUsePermissionIsLost() {
+        select("swordmaster");
+        lastOverlay();
+        var denied = player.addAttachment(plugin, "dmcstyles.use", false);
+        server.getScheduler().performTicks(1);
+        assertEquals(net.kyori.adventure.text.Component.empty(), lastOverlay());
+        player.removeAttachment(denied);
+        server.getScheduler().performTicks(1);
+        assertEquals(StyleHud.render(Style.SWORDMASTER, 0), lastOverlay().children().getFirst());
+        plugin.getConfig().set("hud.enabled", false);
+        server.getScheduler().performTicks(1);
+        assertEquals(net.kyori.adventure.text.Component.empty(), lastOverlay());
+        server.getScheduler().performTicks(25);
+        assertNull(lastOverlay());
+    }
+
+    @Test void disablingThePluginClearsTheHud() {
+        select("trickster");
+        lastOverlay();
+        server.getPluginManager().disablePlugin(plugin);
+        assertEquals(net.kyori.adventure.text.Component.empty(), lastOverlay());
+    }
+
+    @Test void switchingStylesSendsBothLettersThenSettlesWithoutChangingTheSelectedStyle() {
+        select("swordmaster");
+        lastOverlay();
+        select("trickster");
+        var transition = lastOverlay().children().getFirst();
+        assertEquals(2, transition.children().size());
+        assertEquals(net.kyori.adventure.key.Key.key("dmcstyles:swordmaster"), transition.children().getFirst().font());
+        assertEquals(net.kyori.adventure.key.Key.key("dmcstyles:trickster"), transition.children().getLast().font());
+        assertEquals("TRICKSTER", player.getPersistentDataContainer().get(new org.bukkit.NamespacedKey(plugin, "style"),
+            org.bukkit.persistence.PersistentDataType.STRING));
+        server.getScheduler().performTicks(2);
+        assertEquals(2, lastOverlay().children().getFirst().children().getLast().color().blue());
+        server.getScheduler().performTicks(4);
+        assertEquals(1, lastOverlay().children().getFirst().children().size());
+        server.getScheduler().performTicks(4);
+        assertEquals(StyleHud.render(Style.TRICKSTER, 0), lastOverlay().children().getFirst());
+        server.getScheduler().performTicks(19);
+        assertNull(lastOverlay());
+    }
+
+    @Test void choosingTheSameStyleDoesNotRestartThePop() {
+        select("swordmaster");
+        select("trickster");
+        server.getScheduler().performTicks(3);
+        lastOverlay();
+        select("trickster");
+        assertNull(lastOverlay());
+        server.getScheduler().performTicks(7);
+        assertEquals(StyleHud.render(Style.TRICKSTER, 0), lastOverlay().children().getFirst());
+    }
+
+    @Test void permissionLossDuringTransitionRemovesBothLettersAndRestoresAStaticHud() {
+        select("swordmaster");
+        select("trickster");
+        lastOverlay();
+        var denied = player.addAttachment(plugin, "dmcstyles.use", false);
+        server.getScheduler().performTicks(1);
+        assertEquals(net.kyori.adventure.text.Component.empty(), lastOverlay());
+        player.removeAttachment(denied);
+        server.getScheduler().performTicks(1);
+        assertEquals(StyleHud.render(Style.TRICKSTER, 0), lastOverlay().children().getFirst());
     }
 }
