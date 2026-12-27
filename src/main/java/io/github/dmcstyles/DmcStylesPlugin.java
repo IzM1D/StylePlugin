@@ -152,8 +152,8 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
     private PlayerState state(Player p) {
         return states.computeIfAbsent(p.getUniqueId(), ignored -> {
             PlayerState s = new PlayerState();
-            Style saved = Style.parse(p.getPersistentDataContainer().getOrDefault(styleKey, PersistentDataType.STRING, "off"));
-            s.style = saved == null ? Style.OFF : saved;
+            Style saved = Style.parse(p.getPersistentDataContainer().getOrDefault(styleKey, PersistentDataType.STRING, "swordmaster"));
+            s.style = saved == null ? Style.SWORDMASTER : saved;
             s.releaseCharge = Math.clamp(p.getPersistentDataContainer().getOrDefault(releaseChargeKey, PersistentDataType.INTEGER, 0), 0, 4);
             s.teleportReadyAtMillis = p.getPersistentDataContainer().getOrDefault(teleportCooldownKey, PersistentDataType.LONG, 0L);
             if (s.teleportReadyAtMillis > teleportClock.getAsLong()) {
@@ -948,10 +948,13 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
             return;
         }
         if (e.getHand() != EquipmentSlot.HAND || state(e.getPlayer()).style == Style.OFF) return;
-        if (EntityInteractionPriority.functional(e.getRightClicked())) {
+        if (EntityInteractionPriority.functional(e.getPlayer(), e.getRightClicked())) {
             emptyHandInput.remove(e.getPlayer());
             return;
         }
+        // A secondary-hand feed/tool interaction must not be swallowed by a main-hand
+        // ability that cannot start with that offhand item equipped anyway.
+        if (!offhandAllowed(e.getPlayer(), state(e.getPlayer()).style)) return;
         ItemStack main = e.getPlayer().getInventory().getItemInMainHand();
         if (teleportGesture(e.getPlayer(), state(e.getPlayer()))
             && (items.supported(main) || (main.isEmpty() && settings.emptyHandEnabled()))) {
@@ -1037,6 +1040,12 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void swap(PlayerSwapHandItemsEvent e) {
+        Player p = e.getPlayer();
+        if (getConfig().getBoolean("style-hotkey.enabled", true) && p.hasPermission("dmcstyles.use")) {
+            e.setCancelled(true);
+            selectStyle(p, state(p).style.next());
+            return;
+        }
         if (state(e.getPlayer()).equipmentLocked(tick)) e.setCancelled(true);
         else { items.restore(e.getMainHandItem()); items.restore(e.getOffHandItem()); }
     }
@@ -1103,6 +1112,25 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         if (s.hovering()) endCombo(e.getPlayer(), s);
     }
 
+    private boolean selectStyle(Player p, Style selected) {
+        if (p.isDead() || !p.hasPermission("dmcstyles.use")) return false;
+        PlayerState s = state(p);
+        if (s.busy(tick)) { message(p, "Сначала закончи активный приём или выход из блока."); return false; }
+        p.clearActiveItem();
+        items.restoreInventory(p);
+        s.hudTransition.switchStyle(s.style, selected, s.releaseCharge, tick);
+        s.style = selected;
+        s.debugMessage = null;
+        renderOverlay(p, s);
+        p.getPersistentDataContainer().set(styleKey, PersistentDataType.STRING, selected.name());
+        s.emptyHandUntil = 0;
+        emptyHandInput.remove(p);
+        teleportOutline.remove(p);
+        items.synchronize(p, selected == Style.ROYALGUARD);
+        message(p, Component.text("Стиль: " + selected.title, NamedTextColor.AQUA));
+        return true;
+    }
+
     @Override public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         if (args.length >= 1 && args[0].equalsIgnoreCase("debug")) {
             if (!sender.hasPermission("dmcstyles.admin")) { message(sender, "Нет права dmcstyles.admin"); return true; }
@@ -1143,19 +1171,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
         if (args.length != 1) { message(p, "Использование: /style <royalguard|trickster|swordmaster|off>"); return true; }
         Style selected = Style.parse(args[0]);
         if (selected == null) { message(p, "Неизвестный стиль"); return true; }
-        if (s.busy(tick)) { message(p, "Сначала закончи активный приём или выход из блока."); return true; }
-        p.clearActiveItem();
-        items.restoreInventory(p);
-        s.hudTransition.switchStyle(s.style, selected, s.releaseCharge, tick);
-        s.style = selected;
-        s.debugMessage = null;
-        renderOverlay(p, s);
-        p.getPersistentDataContainer().set(styleKey, PersistentDataType.STRING, selected.name());
-        s.emptyHandUntil = 0;
-        emptyHandInput.remove(p);
-        teleportOutline.remove(p);
-        items.synchronize(p, selected == Style.ROYALGUARD);
-        message(p, Component.text("Стиль: " + selected.title, NamedTextColor.AQUA));
+        selectStyle(p, selected);
         return true;
     }
 

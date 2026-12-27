@@ -774,6 +774,8 @@ class CombatRegressionTest {
     }
 
     @Test void axeStunAllowsSlotHandAndInventoryChangesButKeepsMovementAndJumpLocked() {
+        // With the style hotkey disabled, native offhand swap remains available during axe stun.
+        plugin.getConfig().set("style-hotkey.enabled", false);
         startAxe();
         var airborneSlot = new org.bukkit.event.player.PlayerItemHeldEvent(player, 0, 1);
         server.getPluginManager().callEvent(airborneSlot);
@@ -1027,13 +1029,13 @@ class CombatRegressionTest {
         for (var type : java.util.List.of(org.bukkit.entity.EntityType.HORSE, org.bukkit.entity.EntityType.DONKEY,
             org.bukkit.entity.EntityType.CAMEL, org.bukkit.entity.EntityType.LLAMA, org.bukkit.entity.EntityType.STRIDER,
             org.bukkit.entity.EntityType.HAPPY_GHAST, org.bukkit.entity.EntityType.VILLAGER,
-            org.bukkit.entity.EntityType.WANDERING_TRADER, org.bukkit.entity.EntityType.COW,
-            org.bukkit.entity.EntityType.SHEEP, org.bukkit.entity.EntityType.WOLF, org.bukkit.entity.EntityType.CAT,
-            org.bukkit.entity.EntityType.ALLAY, org.bukkit.entity.EntityType.DOLPHIN, org.bukkit.entity.EntityType.IRON_GOLEM,
-            org.bukkit.entity.EntityType.SNOW_GOLEM, org.bukkit.entity.EntityType.ARMOR_STAND,
+            org.bukkit.entity.EntityType.WANDERING_TRADER, org.bukkit.entity.EntityType.WOLF, org.bukkit.entity.EntityType.CAT,
+            org.bukkit.entity.EntityType.ALLAY, org.bukkit.entity.EntityType.ARMOR_STAND,
             org.bukkit.entity.EntityType.OAK_BOAT, org.bukkit.entity.EntityType.MINECART,
             org.bukkit.entity.EntityType.INTERACTION)) {
             var entity = world.spawnEntity(new Location(world, 0, 65, 2), type);
+            if (entity instanceof org.bukkit.entity.Steerable mount) mount.setSaddle(true);
+            if (entity instanceof org.bukkit.entity.Tameable pet && !(entity instanceof org.bukkit.entity.Vehicle)) pet.setOwner(player);
             for (boolean sneaking : new boolean[]{false, true}) {
                 player.setSneaking(sneaking);
                 for (var hand : java.util.List.of(EquipmentSlot.HAND, EquipmentSlot.OFF_HAND)) {
@@ -1114,6 +1116,119 @@ class CombatRegressionTest {
         assertTrue(event.isCancelled());
         assertTrue(hit().isCancelled());
         assertTrue(player.getVelocity().getZ() > 0);
+    }
+
+    static java.util.stream.Stream<org.junit.jupiter.params.provider.Arguments> golemAbilityCases() {
+        return java.util.stream.Stream.of(false, true).flatMap(snow -> blockPriorityCases().flatMap(args ->
+            java.util.stream.Stream.of("entity", "precise", "fallback").map(input ->
+                org.junit.jupiter.params.provider.Arguments.of(args.get()[0], args.get()[1], snow, input))));
+    }
+
+    private LivingEntity golem(boolean snow) {
+        LivingEntity target = snow ? new org.mockbukkit.mockbukkit.entity.SnowmanMock(server, UUID.randomUUID()) {
+            @Override public double getGravity() { return .08; }
+            @Override public float getAirDrag() { return .98f; }
+            @Override public double getLastDamage() { return 0; }
+            @Override public void setLastDamage(double value) {}
+            @Override public void damage(double amount, DamageSource source) { simpleHit(this, amount, source); }
+        } : new org.mockbukkit.mockbukkit.entity.IronGolemMock(server, UUID.randomUUID()) {
+            @Override public double getGravity() { return .08; }
+            @Override public float getAirDrag() { return .98f; }
+            @Override public double getLastDamage() { return 0; }
+            @Override public void setLastDamage(double value) {}
+            @Override public void damage(double amount, DamageSource source) { simpleHit(this, amount, source); }
+        };
+        target.teleport(new Location(world, 0, 65, 2));
+        world.addEntity(target);
+        return target;
+    }
+
+    private void simpleHit(LivingEntity target, double amount, DamageSource source) {
+        var event = new EntityDamageByEntityEvent(source.getCausingEntity(), target,
+            EntityDamageEvent.DamageCause.ENTITY_ATTACK, source, amount);
+        server.getPluginManager().callEvent(event);
+        if (!event.isCancelled()) target.setHealth(Math.max(0, target.getHealth() - event.getFinalDamage()));
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.MethodSource("golemAbilityCases")
+    void golemsAcceptAbilitiesAcrossStylesWeaponsAndAllInputPaths(String style, Material item, boolean snow, String input) {
+        player.getInventory().setItemInMainHand(item == Material.AIR ? ItemStack.empty() : ItemStack.of(item));
+        choose(style);
+        player.setOnGround(true);
+        world.aimed = golem(snow);
+        assertFalse(EntityInteractionPriority.functional(player, world.aimed));
+        if (input.equals("fallback")) click();
+        else {
+            PlayerInteractEntityEvent event = input.equals("precise")
+                ? new org.bukkit.event.player.PlayerInteractAtEntityEvent(player, world.aimed, new Vector(), EquipmentSlot.HAND)
+                : new PlayerInteractEntityEvent(player, world.aimed, EquipmentSlot.HAND);
+            server.getPluginManager().callEvent(event);
+            assertTrue(event.isCancelled());
+        }
+        if (style.equals("trickster")) { assertTrue(hit().isCancelled()); assertTrue(player.getVelocity().getZ() > 0); }
+        else if (style.equals("royalguard")) assertEquals(0, player.getWalkSpeed());
+        else if (item == Material.IRON_AXE) assertTrue(player.getVelocity().getY() > 0);
+        else { assertTrue(world.aimed.getHealth() < world.aimed.getMaxHealth()); assertTrue(world.aimed.getVelocity().getY() > 0); }
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"trickster", "royalguard"})
+    void emptyHandSensorMayHandOffToAGolemWithoutBlockingTheAbility(String style) {
+        player.getInventory().setItemInMainHand(ItemStack.empty());
+        choose(style);
+        server.getScheduler().performTicks(1);
+        Interaction stale = sensor();
+        world.aimed = golem(false);
+        sensorClick(stale);
+        if (style.equals("royalguard")) assertEquals(0, player.getWalkSpeed());
+        else assertTrue(hit().isCancelled());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"swordmaster", "trickster", "royalguard"})
+    void repairFeedAndShearItemsKeepNativeEntityInteractions(String style) {
+        for (var pair : java.util.Map.of(Material.IRON_INGOT, org.bukkit.entity.EntityType.IRON_GOLEM,
+            Material.SHEARS, org.bukkit.entity.EntityType.SNOW_GOLEM, Material.WHEAT, org.bukkit.entity.EntityType.COW).entrySet()) {
+            player.getInventory().setItemInMainHand(ItemStack.of(pair.getKey()));
+            choose(style);
+            var mob = world.spawnEntity(new Location(world, 0, 65, 2), pair.getValue());
+            for (var hand : java.util.List.of(EquipmentSlot.HAND, EquipmentSlot.OFF_HAND)) {
+                var event = new PlayerInteractEntityEvent(player, mob, hand);
+                server.getPluginManager().callEvent(event);
+                assertFalse(event.isCancelled());
+            }
+            assertEquals(new Vector(), player.getVelocity());
+            assertEquals(.2f, player.getWalkSpeed());
+        }
+    }
+
+    @Test void offhandFeedItemIsNotBlockedByAnUnavailableMainHandAbility() {
+        choose("trickster");
+        player.getInventory().setItemInOffHand(ItemStack.of(Material.WHEAT));
+        var cow = world.spawnEntity(new Location(world, 0, 65, 2), org.bukkit.entity.EntityType.COW);
+        var event = new PlayerInteractEntityEvent(player, cow, EquipmentSlot.HAND);
+        server.getPluginManager().callEvent(event);
+        assertFalse(event.isCancelled());
+        assertFalse(hit().isCancelled());
+        assertEquals(new Vector(), player.getVelocity());
+    }
+
+    @Test void idleAnimalsAndWildPetsAreCombatTargetsButOwnedPetsAndSaddledMountsKeepNativeUse() {
+        for (var type : java.util.List.of(org.bukkit.entity.EntityType.COW, org.bukkit.entity.EntityType.SHEEP,
+            org.bukkit.entity.EntityType.DOLPHIN, org.bukkit.entity.EntityType.ZOMBIE, org.bukkit.entity.EntityType.PIG,
+            org.bukkit.entity.EntityType.STRIDER, org.bukkit.entity.EntityType.WOLF, org.bukkit.entity.EntityType.CAT)) {
+            var mob = world.spawnEntity(new Location(world, 0, 65, 2), type);
+            assertFalse(EntityInteractionPriority.functional(player, mob), type.toString());
+            if (mob instanceof org.bukkit.entity.Tameable pet) {
+                pet.setOwner(player);
+                assertTrue(EntityInteractionPriority.functional(player, mob));
+            }
+            if (mob instanceof org.bukkit.entity.Steerable mount) {
+                mount.setSaddle(true);
+                assertTrue(EntityInteractionPriority.functional(player, mob));
+            }
+        }
     }
 
     @Test void functionalEntityAimRespectsReachVisibilityAndBlockingGeometry() {

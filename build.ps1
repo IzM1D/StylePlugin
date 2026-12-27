@@ -29,7 +29,7 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "Build failed with exit code $LASTEXITCODE" }
     $distDir = Join-Path $workspaceDir 'dist'
     New-Item -ItemType Directory -Force -Path $distDir | Out-Null
-    $jarName = 'DMCStyles-0.11.2-test.jar'
+    $jarName = 'DMCStyles-0.12.2-test.jar'
     Copy-Item -LiteralPath (Join-Path $workspaceDir "target\$jarName") -Destination $distDir -Force
     Copy-Item -LiteralPath (Join-Path $workspaceDir 'README.md'), (Join-Path $workspaceDir 'HUD.md'), (Join-Path $workspaceDir 'TESTING.md'), (Join-Path $workspaceDir 'RESEARCH.md'), (Join-Path $workspaceDir 'STUN_RESEARCH.md'), (Join-Path $workspaceDir 'CHANGELOG.md') -Destination $distDir -Force
     Copy-Item -LiteralPath (Join-Path $workspaceDir 'docs\hud-preview.png') -Destination $distDir -Force
@@ -45,7 +45,7 @@ try {
     [System.IO.Compression.ZipFile]::CreateFromDirectory((Join-Path $workspaceDir 'resource-pack'), $packPath)
     $packHash = (Get-FileHash -LiteralPath $packPath -Algorithm SHA1).Hash.ToLowerInvariant()
     [System.IO.File]::WriteAllText((Join-Path $distDir 'DMCStyles-HUD-26.3.sha1.txt'), $packHash)
-    $bundlePath = Join-Path $distDir 'DMCStyles-0.11.2-test-bundle.zip'
+    $bundlePath = Join-Path $distDir 'DMCStyles-0.12.2-test-bundle.zip'
     if (Test-Path -LiteralPath $bundlePath) { Remove-Item -LiteralPath $bundlePath }
     $bundle = [System.IO.Compression.ZipFile]::Open($bundlePath, [System.IO.Compression.ZipArchiveMode]::Create)
     try {

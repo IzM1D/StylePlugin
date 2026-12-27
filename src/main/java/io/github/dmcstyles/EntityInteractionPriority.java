@@ -5,24 +5,30 @@ import org.bukkit.FluidCollisionMode;
 import org.bukkit.attribute.Attribute;
 import org.bukkit.entity.AbstractVillager;
 import org.bukkit.entity.Allay;
-import org.bukkit.entity.Animals;
 import org.bukkit.entity.ArmorStand;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.Interaction;
-import org.bukkit.entity.IronGolem;
+import org.bukkit.entity.LivingEntity;
 import org.bukkit.entity.Player;
-import org.bukkit.entity.Snowman;
+import org.bukkit.entity.Sittable;
+import org.bukkit.entity.Steerable;
+import org.bukkit.entity.Tameable;
 import org.bukkit.entity.Vehicle;
-import org.bukkit.entity.WaterMob;
 
-/** Preserve native mounting, trading, animal and utility-entity interactions before combat input. */
+/** Reserve native mounting, trading, owned-pet and utility interactions, not entire mob families. */
 final class EntityInteractionPriority {
     private EntityInteractionPriority() {}
 
-    static boolean functional(Entity entity) {
-        return entity instanceof Animals || entity instanceof AbstractVillager || entity instanceof Vehicle
-            || entity instanceof WaterMob || entity instanceof Allay || entity instanceof IronGolem
-            || entity instanceof Snowman || entity instanceof ArmorStand || entity instanceof Interaction;
+    static boolean functional(Player player, Entity entity) {
+        // Pigs/striders implement Vehicle even without a saddle, when an empty hand or
+        // combat weapon cannot mount them. Other living vehicles include horses/camels.
+        if (entity instanceof Steerable mount) return mount.hasSaddle() && mount.isAdult();
+        if (entity instanceof Vehicle || entity instanceof AbstractVillager || entity instanceof Allay
+            || entity instanceof ArmorStand || entity instanceof Interaction) return true;
+        if (entity instanceof Tameable pet && entity instanceof Sittable && pet.isTamed()
+            && player.getUniqueId().equals(pet.getOwnerUniqueId())) return true;
+        // Releasing a lead owned by this player is also a native empty-hand action.
+        return entity instanceof LivingEntity living && living.isLeashed() && living.getLeashHolder() == player;
     }
 
     static boolean aimedAt(Player player, Predicate<Entity> ignored) {
@@ -35,7 +41,7 @@ final class EntityInteractionPriority {
         var hit = player.getWorld().rayTraceEntities(eye, direction, reach, 0,
             entity -> entity != player && !ignored.test(entity) && entity.isValid()
                 && !entity.isDead() && player.canSee(entity));
-        if (hit == null || !functional(hit.getHitEntity())) return false;
+        if (hit == null || !functional(player, hit.getHitEntity())) return false;
         var block = player.getWorld().rayTraceBlocks(eye, direction, reach, FluidCollisionMode.NEVER, false);
         return block == null || block.getHitPosition().distanceSquared(eye.toVector())
             >= hit.getHitPosition().distanceSquared(eye.toVector());

@@ -79,7 +79,7 @@ class SettingsTest {
         assertTrue(Settings.migrate(c));
         assertEquals(14, Settings.load(c).dualDuration());
         assertFalse(c.getBoolean("debug"));
-        assertEquals(8, c.getInt("config-version"));
+        assertEquals(10, c.getInt("config-version"));
         assertFalse(Settings.migrate(c));
     }
 
@@ -156,7 +156,7 @@ class SettingsTest {
         assertTrue(Settings.migrate(config));
         assertEquals(6.5, Settings.load(config).teleport().range());
         assertEquals(5000, Settings.load(config).teleport().cooldownMillis());
-        assertEquals(8, config.getInt("config-version"));
+        assertEquals(10, config.getInt("config-version"));
         assertFalse(Settings.migrate(config));
     }
 
@@ -181,6 +181,26 @@ class SettingsTest {
         config.set("hud.enabled", false);
         assertTrue(Settings.migrate(config));
         assertFalse(config.getBoolean("hud.enabled"));
+        assertFalse(Settings.migrate(config));
+    }
+
+    @Test void hotkeyMigrationAddsCycleAndKeepsAnExplicitOptOut() {
+        var config = defaults();
+        config.set("config-version", 8);
+        config.set("style-hotkey", null);
+        assertTrue(Settings.migrate(config));
+        assertTrue(config.getBoolean("style-hotkey.enabled"));
+        config.set("config-version", 9);
+        config.set("style-hotkey", null);
+        config.set("style-menu.swap-key-enabled", false);
+        assertTrue(Settings.migrate(config));
+        assertFalse(config.getBoolean("style-hotkey.enabled"));
+        assertFalse(config.contains("style-menu", true));
+        config.set("config-version", 9);
+        config.set("style-hotkey.enabled", false);
+        config.set("style-menu.swap-key-enabled", true);
+        assertTrue(Settings.migrate(config));
+        assertFalse(config.getBoolean("style-hotkey.enabled"));
         assertFalse(Settings.migrate(config));
     }
 }

@@ -1,6 +1,10 @@
 # Durations use server ticks: 20 ticks = 1 second at 20 TPS.
-config-version: 8
+config-version: 10
 debug: false
+style-hotkey:
+  # Vanilla "Swap Item With Offhand" (F by default). Rebind it to B in client controls.
+  # Swordmaster -> Trickster -> Royalguard -> Swordmaster. Off -> Swordmaster.
+  enabled: true
 hud:
   # Install DMCStyles-HUD-26.3.zip on the client for the top-right custom font/ring.
   # Without the pack the client shows a plain colored S/T/R above the hotbar.

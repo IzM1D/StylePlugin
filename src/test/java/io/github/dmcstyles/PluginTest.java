@@ -319,6 +319,7 @@ class PluginTest {
     }
 
     @Test void hudRefreshesOncePerSecondWhileDebugIsOff() {
+        select("off"); // Test a static HUD rather than the default Swordmaster's outgoing transition.
         select("trickster");
         var first = lastOverlay();
         server.getScheduler().performTicks(19);
@@ -330,6 +331,7 @@ class PluginTest {
     }
 
     @Test void disablingDebugKeepsHudAndDoesNotApplyItsFontToDiagnostics() {
+        select("off");
         select("trickster");
         lastOverlay();
         player.setOp(true);

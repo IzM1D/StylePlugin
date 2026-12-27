@@ -10,7 +10,7 @@ record Settings(int guardPrepare, int guardPerfectUntil, int guardRecovery, doub
                 ReleaseSettings release, TeleportSettings teleport) {
     static boolean migrate(FileConfiguration c) {
         int version = c.getInt("config-version", 1);
-        if (version >= 8) return false;
+        if (version >= 10) return false;
         if (version < 3) {
             if (version < 2) {
                 int previousPerfect = c.getInt("royalguard.perfect-until-ticks", 8);
@@ -50,7 +50,11 @@ record Settings(int guardPrepare, int guardPerfectUntil, int guardRecovery, doub
         if (!c.contains("trickster.teleport.range", true)) c.set("trickster.teleport.range", 8.0);
         if (!c.contains("trickster.teleport.cooldown-seconds", true)) c.set("trickster.teleport.cooldown-seconds", 5.0);
         if (!c.contains("hud.enabled", true)) c.set("hud.enabled", true);
-        c.set("config-version", 8);
+        if (!c.contains("style-hotkey.enabled", true)) {
+            c.set("style-hotkey.enabled", c.getBoolean("style-menu.swap-key-enabled", true));
+        }
+        c.set("style-menu", null);
+        c.set("config-version", 10);
         return true;
     }
 

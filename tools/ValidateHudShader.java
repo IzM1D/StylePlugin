@@ -37,6 +37,19 @@ public class ValidateHudShader {
         deviceField.set(null, device);
 
         try (var source = new PackSource(Path.of(args[0]), pack)) {
+            // Font metadata can reject a resource pack even when its shaders compile.
+            int providerCount = 0;
+            try (var fonts = Files.list(pack.resolve("assets/dmcstyles/font"))) {
+                for (Path font : fonts.filter(path -> path.toString().endsWith(".json")).toList()) {
+                    var definition = com.google.gson.JsonParser.parseString(Files.readString(font)).getAsJsonObject();
+                    for (var provider : definition.getAsJsonArray("providers")) {
+                        net.minecraft.client.gui.font.providers.GlyphProviderDefinition.MAP_CODEC.codec()
+                            .parse(com.mojang.serialization.JsonOps.INSTANCE, provider).getOrThrow();
+                        providerCount++;
+                    }
+                }
+            }
+            System.out.println("PASS: " + providerCount + " font providers decoded by Minecraft's font codec.");
             String vertex = source.getShader(Identifier.parse("minecraft:core/text"), ShaderType.VERTEX);
             String fragment = source.getShader(Identifier.parse("minecraft:core/text"), ShaderType.FRAGMENT);
             Set<Set<String>> variants = Set.of(Set.of("IS_GUI"), Set.of("IS_GUI", "IS_GRAYSCALE"),

@@ -50,6 +50,7 @@ class ReleaseTest {
         player.getAttribute(Attribute.MAX_HEALTH).setBaseValue(100);
         player.setHealth(100);
         player.getInventory().setItemInMainHand(ItemStack.of(Material.WOODEN_SWORD));
+        assertTrue(server.dispatchCommand(player, "style off")); // Isolate charge/HUD timing from the default style's outgoing animation.
         assertTrue(server.dispatchCommand(player, "style royalguard"));
     }
 

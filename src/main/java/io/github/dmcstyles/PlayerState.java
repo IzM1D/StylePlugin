@@ -4,7 +4,7 @@ import org.bukkit.inventory.ItemStack;
 import org.bukkit.util.Vector;
 
 final class PlayerState {
-    Style style = Style.OFF;
+    Style style = Style.SWORDMASTER;
     boolean guardHeld;
     long guardStart;
     long guardExitUntil;
