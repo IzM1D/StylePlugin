@@ -205,7 +205,9 @@ class CombatRegressionTest {
         assertFalse(hit().isCancelled());
         player.setNoDamageTicks(18);
         choose("trickster");
+        player.setFoodLevel(20);
         click();
+        assertEquals(19, player.getFoodLevel());
         assertEquals(.9, player.getVelocity().getZ(), 1.0E-6);
         Location initial = player.getLocation();
         assertTrue(hit().isCancelled());
@@ -221,9 +223,11 @@ class CombatRegressionTest {
         assertEquals(.9, player.getVelocity().getZ(), 1.0E-6);
         assertFalse(hit().isCancelled());
         click(); // The half-second recovery is still active.
+        assertEquals(19, player.getFoodLevel());
         assertFalse(hit().isCancelled());
         server.getScheduler().performTicks(10);
         click();
+        assertEquals(18, player.getFoodLevel());
         assertTrue(hit().isCancelled());
     }
 
@@ -585,10 +589,14 @@ class CombatRegressionTest {
         assertEquals(0, ((org.bukkit.inventory.meta.Damageable) player.getInventory().getItemInMainHand().getItemMeta()).getDamage());
     }
 
-    @Test void tricksterAddsOneDirectionalImpulseAndRetainsSubsequentVelocity() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {0, 1, 20})
+    void tricksterAddsOneDirectionalImpulseAndRetainsSubsequentVelocity(int food) {
         choose("trickster");
+        player.setFoodLevel(food);
         player.setVelocity(new Vector(.4, -.6, .2));
         click();
+        assertEquals(Math.max(0, food - 1), player.getFoodLevel());
         assertEquals(new Vector(.2, -.38, 1.0), player.getVelocity());
         player.setVelocity(new Vector(.08, -.7, .35)); // Simulated gravity/drag after the initial push.
         server.getScheduler().performTicks(15);

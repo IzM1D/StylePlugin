@@ -165,38 +165,48 @@ class TricksterTeleportTest {
 
     List<BlockDisplay> frames() { return new ArrayList<>(world.getEntitiesByClass(BlockDisplay.class)); }
 
-    @Test void teleportsAtExactlyEightBlocksAndPreservesViewWhileClearingMomentum() {
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {0, 2, 4, 20})
+    void teleportsAtExactlyEightBlocksAndPreservesViewWhileClearingMomentum(int food) {
         aim(8);
+        player.setFoodLevel(food);
         player.setVelocity(new Vector(.3, -.7, .2));
         player.setFallDistance(10);
         sneak(true);
         assertEquals(12, frames().size());
         click();
         assertEquals(new Location(world, .5, 65, 8.5, 37, -15), player.getLocation());
+        assertEquals(Math.max(0, food - 4), player.getFoodLevel());
         assertEquals(new Vector(), player.getVelocity());
         assertEquals(0, player.getFallDistance());
         assertTrue(frames().isEmpty());
     }
 
     @Test void cooldownLastsFiveRealSecondsAndInvalidPointDoesNotSpendIt() {
+        player.setFoodLevel(20);
         aim(9);
         sneak(true);
         Location original = player.getLocation();
         click();
         assertEquals(original, player.getLocation());
+        assertEquals(20, player.getFoodLevel());
         aim(7);
         click();
+        assertEquals(16, player.getFoodLevel());
         Location first = player.getLocation();
         aim(0);
         millis.addAndGet(4999);
         click();
         assertEquals(first, player.getLocation());
+        assertEquals(16, player.getFoodLevel());
         millis.incrementAndGet();
         click();
         assertEquals(original, player.getLocation());
+        assertEquals(12, player.getFoodLevel());
     }
 
     @Test void nativeTeleportCancellationDoesNotConsumeCooldown() {
+        player.setFoodLevel(20);
         aim(6);
         sneak(true);
         boolean[] deny = {true};
@@ -208,9 +218,11 @@ class TricksterTeleportTest {
         Location original = player.getLocation();
         click();
         assertEquals(original, player.getLocation());
+        assertEquals(20, player.getFoodLevel());
         deny[0] = false;
         click();
         assertEquals(6.5, player.getLocation().getZ());
+        assertEquals(16, player.getFoodLevel());
     }
 
     @Test void changedTeleportDestinationCannotEscapeTheEightBlockLimit() {

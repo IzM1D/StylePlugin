@@ -347,6 +347,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
             return;
         }
         now = teleportClock.getAsLong();
+        p.setFoodLevel(Math.max(0, p.getFoodLevel() - 4));
         s.teleportReadyAtMillis = now + settings.teleport().cooldownMillis();
         p.getPersistentDataContainer().set(teleportCooldownKey, PersistentDataType.LONG, s.teleportReadyAtMillis);
         s.teleportCooldown.startMillis("Телепорт", now, s.teleportReadyAtMillis);
@@ -414,6 +415,7 @@ public class DmcStylesPlugin extends JavaPlugin implements Listener, TabExecutor
                 s.cooldown(Style.TRICKSTER).start("Trickster", tick, s.dashReady);
                 s.dashDirection = dashDirection(p);
                 applyDashImpulse(p, s);
+                p.setFoodLevel(Math.max(0, p.getFoodLevel() - 1));
                 p.getWorld().playSound(p.getLocation(), Sound.ENTITY_PLAYER_ATTACK_SWEEP, .7f, 1.7f);
                 renderOverlay(p, s);
                 return true;
